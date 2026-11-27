@@ -258,7 +258,10 @@ impl JobWorker {
             .expect("cancel map poisoned")
             .insert(job_id.clone(), cancel_tx);
 
-        let mut cmd = Command::new(&self.config.agy.binary);
+        let effective_binary =
+            crate::installer::resolve_effective_binary(&self.db, &self.config).await;
+
+        let mut cmd = Command::new(&effective_binary);
         cmd.args(&self.config.agy.job_args);
         cmd.arg("-p").arg(&job.prompt);
         cmd.current_dir(&work_dir);
@@ -274,7 +277,7 @@ impl JobWorker {
             Ok(c) => c,
             Err(err) => {
                 self.remove_cancel(&job_id);
-                let msg = format!("Gagal menjalankan '{}': {err}", self.config.agy.binary);
+                let msg = format!("Gagal menjalankan '{effective_binary}': {err}");
                 let _ = log_tx.send(format!("[error] {msg}")).await;
                 drop(log_tx);
                 let _ = log_handle.await;

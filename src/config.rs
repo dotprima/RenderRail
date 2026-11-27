@@ -102,6 +102,47 @@ impl Default for DatabaseConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+pub struct AgyInstallConfig {
+    pub linux: String,
+    pub windows_powershell: String,
+    pub windows_cmd: String,
+    /// Pilihan shell Windows: "powershell" (default) atau "cmd".
+    pub windows_shell: String,
+    /// Batas waktu maksimum instalasi (detik). Default 600 (10 menit).
+    pub timeout_secs: u64,
+    /// Direktori tambahan opsional yang ikut dipindai saat deteksi binary pasca-instalasi.
+    pub extra_search_paths: Vec<PathBuf>,
+}
+
+impl Default for AgyInstallConfig {
+    fn default() -> Self {
+        Self {
+            linux: "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
+            windows_powershell: "irm https://antigravity.google/cli/install.ps1 | iex".to_string(),
+            windows_cmd: "curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd".to_string(),
+            windows_shell: "powershell".to_string(),
+            timeout_secs: 600,
+            extra_search_paths: Vec::new(),
+        }
+    }
+}
+
+impl AgyInstallConfig {
+    pub fn command_for_current_os(&self) -> (&'static str, &str) {
+        if cfg!(windows) {
+            if self.windows_shell.eq_ignore_ascii_case("cmd") {
+                ("cmd", self.windows_cmd.as_str())
+            } else {
+                ("powershell", self.windows_powershell.as_str())
+            }
+        } else {
+            ("sh", self.linux.as_str())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct AgyConfig {
     pub binary: String,
     pub working_dir: PathBuf,
@@ -115,14 +156,24 @@ pub struct AgyConfig {
     /// Argumen perintah ringan non-interaktif untuk mengecek status login `agy`.
     pub auth_check_args: Vec<String>,
     pub auth_check_timeout_secs: u64,
+    pub install: AgyInstallConfig,
 }
 
 impl AgyConfig {
-    pub fn has_full_permission_flag(&self) -> bool {
+    pub fn interactive_full_permission(&self) -> bool {
         self.default_args
             .iter()
-            .chain(self.job_args.iter())
             .any(|a| a == "--dangerously-skip-permissions")
+    }
+
+    pub fn job_full_permission(&self) -> bool {
+        self.job_args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    }
+
+    pub fn has_full_permission_flag(&self) -> bool {
+        self.interactive_full_permission() || self.job_full_permission()
     }
 }
 
@@ -142,6 +193,7 @@ impl Default for AgyConfig {
             skip_auth_check: false,
             auth_check_args: vec!["models".to_string()],
             auth_check_timeout_secs: 10,
+            install: AgyInstallConfig::default(),
         }
     }
 }

@@ -1,5 +1,7 @@
 #![cfg(feature = "ssr")]
 
+mod common;
+
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use uuid::Uuid;
@@ -7,8 +9,8 @@ use uuid::Uuid;
 use renderrail::{
     agy_check::{AgyAuthStatus, AgyHealthMonitor},
     config::{
-        AgyConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode, DatabaseConfig,
-        PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
+        AgyConfig, AgyInstallConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode,
+        DatabaseConfig, PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
     },
     db::{self, messages::NewSessionMessage},
     pty::SessionManager,
@@ -36,17 +38,11 @@ fn dummy_cli_path() -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn test_db_url() -> String {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "mysql://root:@127.0.0.1:3306/renderrail".to_string())
-}
-
 fn base_config(output_dir: PathBuf) -> AppConfig {
     AppConfig {
         server: ServerConfig::default(),
         database: DatabaseConfig {
-            url: test_db_url(),
+            url: common::test_db_url(),
             max_connections: 6,
         },
         workspace: WorkspaceConfig {
@@ -63,6 +59,7 @@ fn base_config(output_dir: PathBuf) -> AppConfig {
             skip_auth_check: true,
             auth_check_args: Vec::new(),
             auth_check_timeout_secs: 5,
+            install: AgyInstallConfig::default(),
         },
         worker: WorkerConfig {
             concurrency: 1,
@@ -100,7 +97,7 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
     let _guard = M4_TEST_MUTEX.lock().await;
     let tmp = std::env::temp_dir().join(format!("rr_m4_rec_{}", Uuid::new_v4()));
     let cfg = Arc::new(base_config(tmp.clone()));
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let pool = common::connect_test_db().await;
 
     // Job A: PROCESSING, attempts=1 < max_attempts=3 -> harus kembali PENDING dengan attempts tetap 1.
     let job_a = db::jobs::create(&pool, "m4-orphan-requeue", 3, None, false)
@@ -185,8 +182,8 @@ async fn agy_auth_failure_holds_worker_queue_without_crashing() {
     cfg.agy.auth_check_args = vec!["-p".into(), "ALWAYS_FAIL".into()];
     let cfg = Arc::new(cfg);
 
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
-    let agy_health = Arc::new(AgyHealthMonitor::new(cfg.clone()));
+    let pool = common::connect_test_db().await;
+    let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), cfg.clone()));
     let st = agy_health.check_now().await;
     assert!(matches!(st, AgyAuthStatus::NotAuthenticated(_)));
     assert!(!agy_health.is_worker_allowed());
@@ -236,8 +233,8 @@ async fn job_timeout_terminates_process_and_cleans_partial_output() {
     cfg.worker.job_timeout_secs = 1;
     let cfg = Arc::new(cfg);
 
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
-    let agy_health = Arc::new(AgyHealthMonitor::new(cfg.clone()));
+    let pool = common::connect_test_db().await;
+    let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), cfg.clone()));
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
     let sessions = Arc::new(SessionManager::new(
         pool.clone(),
@@ -301,7 +298,7 @@ async fn max_active_sessions_limit_enforced() {
     cfg.pty.max_active_sessions = 1;
     let cfg = Arc::new(cfg);
 
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
     let sessions = Arc::new(SessionManager::new(pool.clone(), cfg, workspace.clone()));
 
@@ -339,8 +336,8 @@ async fn max_active_sessions_limit_enforced() {
 async fn cleanup_removes_only_expired_closed_session_messages() {
     let _guard = M4_TEST_MUTEX.lock().await;
     let tmp = std::env::temp_dir().join(format!("rr_m4_clean_{}", Uuid::new_v4()));
-    let cfg = base_config(tmp);
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let _cfg = base_config(tmp);
+    let pool = common::connect_test_db().await;
 
     // 1. Sesi CLOSED 45 hari lalu -> pesan harus terhapus.
     let old_sess = db::sessions::create(&pool, "m4-clean-old", "INTERACTIVE", None, None)
@@ -452,7 +449,7 @@ async fn tmux_session_survives_server_restart_and_reattaches() {
     cfg.agy.use_tmux = true;
     let cfg = Arc::new(cfg);
 
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let pool = common::connect_test_db().await;
 
     // Server instance #1 membuat sesi di dalam tmux.
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());

@@ -4,9 +4,10 @@ use std::{
     time::Duration,
 };
 
+use sqlx::MySqlPool;
 use tokio::process::Command;
 
-use crate::{config::AppConfig, protocol::SystemStatusDto, pty::tmux};
+use crate::{config::AppConfig, installer, protocol::SystemStatusDto, pty::tmux};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyAuthStatus {
@@ -19,18 +20,20 @@ pub enum AgyAuthStatus {
 /// Jika gagal, server tetap berjalan tetapi `JobWorker` menahan eksekusi job dan UI
 /// menampilkan banner peringatan yang jelas.
 pub struct AgyHealthMonitor {
+    db: MySqlPool,
     config: Arc<AppConfig>,
     status: RwLock<AgyAuthStatus>,
 }
 
 impl AgyHealthMonitor {
-    pub fn new(config: Arc<AppConfig>) -> Self {
+    pub fn new(db: MySqlPool, config: Arc<AppConfig>) -> Self {
         let initial = if config.agy.skip_auth_check {
             AgyAuthStatus::Skipped
         } else {
             AgyAuthStatus::NotAuthenticated("Pemeriksaan login agy belum dijalankan".into())
         };
         Self {
+            db,
             config,
             status: RwLock::new(initial),
         }
@@ -49,7 +52,9 @@ impl AgyHealthMonitor {
 
     pub fn dto(&self) -> SystemStatusDto {
         let tmux_available = self.config.agy.use_tmux && tmux::is_tmux_available();
-        let full_permission_mode = self.config.agy.has_full_permission_flag();
+        let interactive_full_permission = self.config.agy.interactive_full_permission();
+        let job_full_permission = self.config.agy.job_full_permission();
+        let full_permission_mode = interactive_full_permission || job_full_permission;
         match self.current() {
             AgyAuthStatus::Ready => SystemStatusDto {
                 agy_ready: true,
@@ -57,6 +62,8 @@ impl AgyHealthMonitor {
                 agy_message: None,
                 tmux_available,
                 full_permission_mode,
+                interactive_full_permission,
+                job_full_permission,
             },
             AgyAuthStatus::Skipped => SystemStatusDto {
                 agy_ready: true,
@@ -64,6 +71,8 @@ impl AgyHealthMonitor {
                 agy_message: None,
                 tmux_available,
                 full_permission_mode,
+                interactive_full_permission,
+                job_full_permission,
             },
             AgyAuthStatus::NotAuthenticated(msg) => SystemStatusDto {
                 agy_ready: false,
@@ -71,11 +80,26 @@ impl AgyHealthMonitor {
                 agy_message: Some(msg),
                 tmux_available,
                 full_permission_mode,
+                interactive_full_permission,
+                job_full_permission,
             },
         }
     }
 
     pub async fn check_now(&self) -> AgyAuthStatus {
+        let binary = installer::resolve_effective_binary(&self.db, &self.config).await;
+        let resolved = installer::find_executable_path(&binary);
+
+        if resolved.is_none() {
+            let msg = format!(
+                "Binary '{binary}' tidak ditemukan di server. Gunakan tombol Install agy di Settings/Sesi atau periksa agy.binary."
+            );
+            tracing::warn!(%msg, "Binary agy tidak ditemukan — worker antrean ditahan");
+            let st = AgyAuthStatus::NotAuthenticated(msg);
+            *self.status.write().expect("agy auth status lock poisoned") = st.clone();
+            return st;
+        }
+
         if self.config.agy.skip_auth_check {
             let st = AgyAuthStatus::Skipped;
             *self.status.write().expect("agy auth status lock poisoned") = st.clone();
@@ -83,11 +107,11 @@ impl AgyHealthMonitor {
             return st;
         }
 
-        let binary = self.config.agy.binary.clone();
+        let exec_path = resolved.unwrap();
         let args = self.config.agy.auth_check_args.clone();
         let timeout_secs = self.config.agy.auth_check_timeout_secs.max(2);
 
-        let mut cmd = Command::new(&binary);
+        let mut cmd = Command::new(&exec_path);
         cmd.args(&args);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());

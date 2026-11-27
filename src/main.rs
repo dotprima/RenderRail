@@ -25,6 +25,7 @@ mod server {
         auth::{extract_client_ip, password, AuthService, ClientIp},
         config::AppConfig,
         db,
+        installer::AgyInstaller,
         pty::SessionManager,
         routes,
         state::AppState,
@@ -63,7 +64,7 @@ mod server {
 
         let pool = db::connect_and_migrate(&config.database).await?;
         let auth = Arc::new(AuthService::from_config(&config)?);
-        let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
+        let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), config.clone()));
         let _ = agy_health.check_now().await;
 
         let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root)?);
@@ -86,6 +87,14 @@ mod server {
         worker.recover_on_startup().await?;
         worker.start();
 
+        let installer = Arc::new(AgyInstaller::new(
+            pool.clone(),
+            config.clone(),
+            sessions.clone(),
+            agy_health.clone(),
+            worker.clone(),
+        ));
+
         let (cleanup_shutdown_tx, cleanup_shutdown_rx) = tokio::sync::watch::channel(false);
         cleanup::spawn_cleanup_task(pool.clone(), config.cleanup.clone(), cleanup_shutdown_rx);
 
@@ -102,6 +111,7 @@ mod server {
             workspace,
             sessions: sessions.clone(),
             worker: worker.clone(),
+            installer,
         };
 
         let leptos_routes = generate_route_list(App);

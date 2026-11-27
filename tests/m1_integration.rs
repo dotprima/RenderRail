@@ -1,26 +1,12 @@
 #![cfg(feature = "ssr")]
 
-use renderrail::{
-    config::DatabaseConfig,
-    db::{self, messages::NewSessionMessage},
-};
+mod common;
 
-fn test_db_url() -> String {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "mysql://root:@127.0.0.1:3306/renderrail".to_string())
-}
+use renderrail::db::{self, messages::NewSessionMessage};
 
 #[tokio::test]
 async fn migrations_and_crud_smoke() {
-    let cfg = DatabaseConfig {
-        url: test_db_url(),
-        max_connections: 4,
-    };
-
-    let pool = db::connect_and_migrate(&cfg)
-        .await
-        .expect("connect and migrate should succeed");
+    let pool = common::connect_test_db().await;
 
     db::health_check(&pool)
         .await

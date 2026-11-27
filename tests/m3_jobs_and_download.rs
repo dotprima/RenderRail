@@ -1,5 +1,7 @@
 #![cfg(feature = "ssr")]
 
+mod common;
+
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
@@ -16,10 +18,11 @@ use renderrail::{
     agy_check::AgyHealthMonitor,
     auth::{password, AuthService},
     config::{
-        AgyConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode, DatabaseConfig,
-        PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
+        AgyConfig, AgyInstallConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode,
+        DatabaseConfig, PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
     },
     db,
+    installer::AgyInstaller,
     pty::SessionManager,
     routes,
     state::AppState,
@@ -47,14 +50,9 @@ fn dummy_cli_path() -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn test_db_url() -> String {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "mysql://root:@127.0.0.1:3306/renderrail".to_string())
-}
-
 async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
+    let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
         server: ServerConfig {
             allowed_origins: vec!["http://127.0.0.1:3000".into()],
@@ -63,7 +61,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
             ..ServerConfig::default()
         },
         database: DatabaseConfig {
-            url: test_db_url(),
+            url: common::test_db_url(),
             max_connections: 6,
         },
         workspace: WorkspaceConfig {
@@ -80,6 +78,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
             skip_auth_check: true,
             auth_check_args: Vec::new(),
             auth_check_timeout_secs: 5,
+            install: AgyInstallConfig::default(),
         },
         worker: WorkerConfig {
             concurrency: 1,
@@ -101,9 +100,6 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         },
     });
 
-    let pool = db::connect_and_migrate(&config.database)
-        .await
-        .expect("db connect + migrate");
     let auth = Arc::new(AuthService::from_config(&config).expect("auth init"));
     let cookie = auth
         .issue_session_cookie()
@@ -112,7 +108,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         .next()
         .unwrap()
         .to_string();
-    let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
+    let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), config.clone()));
     let workspace =
         Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root).expect("ws"));
     let sessions = Arc::new(SessionManager::new(
@@ -127,6 +123,13 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         sessions.clone(),
         agy_health.clone(),
     ));
+    let installer = Arc::new(AgyInstaller::new(
+        pool.clone(),
+        config.clone(),
+        sessions.clone(),
+        agy_health.clone(),
+        worker.clone(),
+    ));
 
     let state = AppState {
         leptos_options: LeptosOptions::builder().output_name("renderrail").build(),
@@ -137,6 +140,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         workspace,
         sessions,
         worker,
+        installer,
     };
 
     (state, cookie)

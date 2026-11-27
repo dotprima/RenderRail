@@ -60,14 +60,43 @@ pub struct LiveSession {
 impl LiveSession {
     pub async fn spawn_interactive(
         session_id: String,
+        binary: &str,
         tmux_name: Option<String>,
         working_dir: &Path,
         db: MySqlPool,
         config: Arc<AppConfig>,
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
-        let cmd = build_spawn_command(&config, tmux_name.as_deref(), working_dir);
-        Self::spawn_with_command(session_id, tmux_name, cmd, db, config, on_closed).await
+        let cmd = build_spawn_command(&config, binary, tmux_name.as_deref(), working_dir);
+        Self::spawn_with_command(
+            session_id,
+            "INTERACTIVE".to_string(),
+            tmux_name,
+            cmd,
+            db,
+            config,
+            move |sid, _exit_code| on_closed(sid),
+        )
+        .await
+    }
+
+    pub async fn spawn_install(
+        session_id: String,
+        cmd: CommandBuilder,
+        db: MySqlPool,
+        config: Arc<AppConfig>,
+        on_finished: impl FnOnce(String, Option<i32>) + Send + 'static,
+    ) -> Result<Arc<Self>, AppError> {
+        Self::spawn_with_command(
+            session_id,
+            "INSTALL".to_string(),
+            None,
+            cmd,
+            db,
+            config,
+            on_finished,
+        )
+        .await
     }
 
     #[cfg(all(unix, feature = "tmux"))]
@@ -79,16 +108,27 @@ impl LiveSession {
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
         let cmd = tmux::build_attach_command(&tmux_name);
-        Self::spawn_with_command(session_id, Some(tmux_name), cmd, db, config, on_closed).await
+        Self::spawn_with_command(
+            session_id,
+            "INTERACTIVE".to_string(),
+            Some(tmux_name),
+            cmd,
+            db,
+            config,
+            move |sid, _exit_code| on_closed(sid),
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_with_command(
         session_id: String,
+        kind: String,
         tmux_name: Option<String>,
         cmd: CommandBuilder,
         db: MySqlPool,
         config: Arc<AppConfig>,
-        on_closed: impl FnOnce(String) + Send + 'static,
+        on_closed: impl FnOnce(String, Option<i32>) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
         let pty_system = native_pty_system();
         let initial_cols = config.pty.initial_cols.clamp(20, 300);
@@ -104,7 +144,7 @@ impl LiveSession {
             .map_err(|e| AppError::Internal(format!("Gagal membuka PTY: {e}")))?;
 
         let child = pair.slave.spawn_command(cmd).map_err(|e| {
-            AppError::Internal(format!("Gagal menjalankan '{}': {e}", config.agy.binary))
+            AppError::Internal(format!("Gagal menjalankan proses PTY: {e}"))
         })?;
         drop(pair.slave);
 
@@ -133,7 +173,7 @@ impl LiveSession {
         .await?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(128);
-        let (actor_done_tx, actor_done_rx) = oneshot::channel::<()>();
+        let (actor_done_tx, actor_done_rx) = oneshot::channel::<Option<i32>>();
         let closed = Arc::new(AtomicBool::new(false));
         let detaching = Arc::new(AtomicBool::new(false));
 
@@ -163,7 +203,7 @@ impl LiveSession {
         let sid_cleanup = session_id.clone();
 
         tokio::spawn(async move {
-            let _ = actor_done_rx.await;
+            let exit_code = actor_done_rx.await.ok().flatten();
             closed_cleanup.store(true, Ordering::Release);
 
             if detaching_cleanup.load(Ordering::Acquire) {
@@ -200,12 +240,12 @@ impl LiveSession {
                 }
             }
 
-            on_closed(sid_cleanup);
+            on_closed(sid_cleanup, exit_code);
         });
 
         Ok(Arc::new(Self {
             id: session_id,
-            kind: "INTERACTIVE".to_string(),
+            kind,
             tmux_name,
             cmd_tx,
             batch_tx: batcher.tx,
@@ -329,6 +369,7 @@ impl Drop for LiveSession {
 
 fn build_spawn_command(
     config: &AppConfig,
+    binary: &str,
     tmux_name: Option<&str>,
     working_dir: &Path,
 ) -> CommandBuilder {
@@ -336,7 +377,7 @@ fn build_spawn_command(
     if let Some(tname) = tmux_name {
         return tmux::build_new_session_command(
             tname,
-            &config.agy.binary,
+            binary,
             &config.agy.default_args,
             working_dir,
         );
@@ -345,7 +386,7 @@ fn build_spawn_command(
     #[cfg(not(all(unix, feature = "tmux")))]
     let _ = tmux_name;
 
-    let mut cmd = CommandBuilder::new(&config.agy.binary);
+    let mut cmd = CommandBuilder::new(binary);
     cmd.args(&config.agy.default_args);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -409,53 +450,73 @@ fn spawn_command_actor(
     mut child: Box<dyn Child + Send + Sync>,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     close_timeout: Duration,
-    actor_done_tx: oneshot::Sender<()>,
+    actor_done_tx: oneshot::Sender<Option<i32>>,
 ) {
     tokio::task::spawn_blocking(move || {
         let child_pid = child.process_id();
         let mut reply_slot: Option<oneshot::Sender<()>> = None;
+        let mut exit_code: Option<i32> = None;
 
-        while let Some(cmd) = cmd_rx.blocking_recv() {
-            match cmd {
-                SessionCommand::Write(bytes) | SessionCommand::WriteRaw(bytes) => {
-                    if let Err(err) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
-                        tracing::debug!(session_id = %session_id, error = %err, "Gagal menulis ke PTY");
+        let rt_handle = tokio::runtime::Handle::current();
+        loop {
+            match rt_handle.block_on(tokio::time::timeout(
+                Duration::from_millis(40),
+                cmd_rx.recv(),
+            )) {
+                Ok(Some(cmd)) => match cmd {
+                    SessionCommand::Write(bytes) | SessionCommand::WriteRaw(bytes) => {
+                        if let Err(err) = writer.write_all(&bytes).and_then(|_| writer.flush()) {
+                            tracing::debug!(session_id = %session_id, error = %err, "Gagal menulis ke PTY");
+                            break;
+                        }
+                    }
+                    SessionCommand::Resize { cols, rows } => {
+                        let size = PtySize {
+                            cols: cols.clamp(20, 300),
+                            rows: rows.clamp(5, 120),
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        };
+                        if let Err(err) = master.resize(size) {
+                            tracing::debug!(session_id = %session_id, error = %err, "Gagal resize PTY");
+                        }
+                    }
+                    SessionCommand::Close(reply) => {
+                        if let Some(ref tname) = tmux_name {
+                            tmux::kill_session(tname);
+                        }
+                        terminate_child(&mut child, child_pid, close_timeout);
+                        reply_slot = Some(reply);
                         break;
                     }
-                }
-                SessionCommand::Resize { cols, rows } => {
-                    let size = PtySize {
-                        cols: cols.clamp(20, 300),
-                        rows: rows.clamp(5, 120),
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    };
-                    if let Err(err) = master.resize(size) {
-                        tracing::debug!(session_id = %session_id, error = %err, "Gagal resize PTY");
+                    SessionCommand::Detach(reply) => {
+                        // Lepas klien tmux (SIGHUP/kill pada proses klien tmux) tanpa mematikan server sesi tmux.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        reply_slot = Some(reply);
+                        break;
                     }
-                }
-                SessionCommand::Close(reply) => {
-                    if let Some(ref tname) = tmux_name {
-                        tmux::kill_session(tname);
+                    SessionCommand::ForceKill => {
+                        terminate_child(&mut child, child_pid, Duration::from_millis(200));
+                        break;
                     }
-                    terminate_child(&mut child, child_pid, close_timeout);
-                    reply_slot = Some(reply);
+                    SessionCommand::NaturalExit => {
+                        exit_code = child.wait().ok().map(|s| s.exit_code() as i32);
+                        break;
+                    }
+                },
+                Ok(None) => {
+                    exit_code = child.wait().ok().map(|s| s.exit_code() as i32);
                     break;
                 }
-                SessionCommand::Detach(reply) => {
-                    // Lepas klien tmux (SIGHUP/kill pada proses klien tmux) tanpa mematikan server sesi tmux.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    reply_slot = Some(reply);
-                    break;
-                }
-                SessionCommand::ForceKill => {
-                    terminate_child(&mut child, child_pid, Duration::from_millis(200));
-                    break;
-                }
-                SessionCommand::NaturalExit => {
-                    let _ = child.wait();
-                    break;
+                Err(_) => {
+                    // Poll exit status anak agar ConPTY Windows yang menahan EOF setelah proses selesai tetap mendeteksi exit.
+                    if let Ok(Some(status)) = child.try_wait() {
+                        exit_code = Some(status.exit_code() as i32);
+                        // Beri waktu singkat agar sisa byte di pipe PTY sempat terbaca reader sebelum master di-drop.
+                        std::thread::sleep(Duration::from_millis(120));
+                        break;
+                    }
                 }
             }
         }
@@ -466,7 +527,7 @@ fn spawn_command_actor(
         if let Some(reply) = reply_slot {
             let _ = reply.send(());
         }
-        let _ = actor_done_tx.send(());
+        let _ = actor_done_tx.send(exit_code);
     });
 }
 

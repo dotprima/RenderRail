@@ -1,17 +1,23 @@
 use leptos::prelude::*;
-use leptos_router::{components::A, hooks::use_params_map};
+use leptos_router::{
+    components::A,
+    hooks::{use_navigate, use_params_map},
+};
 
 use crate::{
     app::{
         components::{
-            badges::{PermissionWarningBadge, StatusBadge},
+            badges::{KindBadge, PermissionWarningBadge, StatusBadge},
             icons::IconArrowLeft,
             states::AlertBanner,
         },
         layout::{AppLayout, HeaderConnBadge, HeaderConnTone, ShellConnectionContext},
     },
     protocol::SessionMessageDto,
-    server_fns::sessions::{close_session, get_session},
+    server_fns::{
+        sessions::{close_session, create_session, get_session},
+        system::{cancel_agy_install, get_agy_status},
+    },
 };
 
 #[allow(dead_code)]
@@ -135,6 +141,36 @@ pub fn SessionDetailPage() -> impl IntoView {
     let close_action = Action::new(move |id: &String| {
         let id = id.clone();
         async move { close_session(id).await }
+    });
+
+    let cancel_install_action = Action::new(|_: &()| async move { cancel_agy_install().await });
+    let open_login_action =
+        Action::new(|_: &()| async move { create_session(Some("Login agy".into()), None).await });
+    let navigate = use_navigate();
+
+    let install_status_res = Resource::new(
+        move || (session_kind.get(), session_status.get()),
+        |(kind, _)| async move {
+            if kind == "INSTALL" {
+                get_agy_status().await.ok()
+            } else {
+                None
+            }
+        },
+    );
+
+    Effect::new(move |_| {
+        if let Some(Ok(sess)) = open_login_action.value().get() {
+            navigate(&format!("/sessions/{}", sess.id), Default::default());
+        } else if let Some(Err(err)) = open_login_action.value().get() {
+            ws_error.set(Some(err.to_string()));
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(Err(err)) = cancel_install_action.value().get() {
+            ws_error.set(Some(err.to_string()));
+        }
     });
 
     Effect::new(move |_| {
@@ -599,13 +635,18 @@ pub fn SessionDetailPage() -> impl IntoView {
                         <Suspense fallback=|| ()>
                             {move || match session_res.get() {
                                 Some(Ok(sess)) => {
-                                    let proj_badge = match (sess.project_id, sess.project_dir_name) {
-                                        (Some(_), Some(dir)) => view! {
-                                            <span class="badge badge-project">{dir}</span>
-                                        }.into_any(),
-                                        _ => view! {
-                                            <span class="badge badge-muted">"project dihapus"</span>
-                                        }.into_any(),
+                                    let is_install = sess.kind == "INSTALL";
+                                    let proj_badge = if is_install {
+                                        view! { <KindBadge kind="INSTALL"/> }.into_any()
+                                    } else {
+                                        match (sess.project_id, sess.project_dir_name) {
+                                            (Some(_), Some(dir)) => view! {
+                                                <span class="badge badge-project">{dir}</span>
+                                            }.into_any(),
+                                            _ => view! {
+                                                <span class="badge badge-muted">"project dihapus"</span>
+                                            }.into_any(),
+                                        }
                                     };
                                     let perm_badge = sess.full_permission_mode.then(|| view! {
                                         <PermissionWarningBadge/>
@@ -619,7 +660,17 @@ pub fn SessionDetailPage() -> impl IntoView {
                             }}
                         </Suspense>
                         <StatusBadge status=Signal::derive(move || session_status.get())/>
-                        <Show when=move || session_status.get() == "OPEN">
+                        <Show when=move || session_status.get() == "OPEN" && session_kind.get() == "INSTALL">
+                            <button
+                                type="button"
+                                class="btn btn-danger btn-sm"
+                                disabled=move || cancel_install_action.pending().get()
+                                on:click=move |_| { cancel_install_action.dispatch(()); }
+                            >
+                                "Batal Instalasi"
+                            </button>
+                        </Show>
+                        <Show when=move || session_status.get() == "OPEN" && session_kind.get() != "INSTALL">
                             <button
                                 type="button"
                                 class="btn btn-danger btn-sm"
@@ -668,13 +719,60 @@ pub fn SessionDetailPage() -> impl IntoView {
                 <Show
                     when=move || is_interactive() && session_status.get() == "OPEN"
                     fallback=move || view! {
-                        <div class="card muted readonly-bar">
-                            {move || if !is_interactive() {
-                                "Sesi ini bersifat read-only."
-                            } else {
-                                "Sesi sudah ditutup. Riwayat layar tetap tersimpan dan bisa dibaca kapan saja."
-                            }}
-                        </div>
+                        <Show
+                            when=move || session_kind.get() == "INSTALL" && session_status.get() != "OPEN"
+                            fallback=move || view! {
+                                <div class="card muted readonly-bar">
+                                    {move || if session_kind.get() == "INSTALL" {
+                                        "Instalasi agy sedang berlangsung (output live read-only)..."
+                                    } else if !is_interactive() {
+                                        "Sesi ini bersifat read-only."
+                                    } else {
+                                        "Sesi sudah ditutup. Riwayat layar tetap tersimpan dan bisa dibaca kapan saja."
+                                    }}
+                                </div>
+                            }
+                        >
+                            <Suspense fallback=|| view! { <div class="card muted readonly-bar">"Memeriksa hasil instalasi..."</div> }>
+                                {move || match install_status_res.get().flatten() {
+                                    Some(st) => {
+                                        let msg = st
+                                            .last_install_result
+                                            .as_ref()
+                                            .map(|r| r.message.clone())
+                                            .unwrap_or_else(|| {
+                                                if st.installed {
+                                                    "agy terdeteksi siap dipakai.".into()
+                                                } else {
+                                                    "Instalasi selesai. Periksa status agy di Settings.".into()
+                                                }
+                                            });
+                                        let ok = st.installed;
+                                        view! {
+                                            <div class="card install-result-bar">
+                                                <span>{msg}</span>
+                                                <div class="session-card-actions">
+                                                    <A href="/settings" attr:class="btn btn-sm">"Buka Settings"</A>
+                                                    {ok.then(move || view! {
+                                                        <button
+                                                            type="button"
+                                                            class="btn btn-primary btn-sm"
+                                                            disabled=move || open_login_action.pending().get()
+                                                            on:click=move |_| { open_login_action.dispatch(()); }
+                                                        >
+                                                            "Buka sesi untuk login"
+                                                        </button>
+                                                    })}
+                                                </div>
+                                            </div>
+                                        }.into_any()
+                                    }
+                                    None => view! {
+                                        <div class="card muted readonly-bar">"Sesi instalasi telah selesai."</div>
+                                    }.into_any(),
+                                }}
+                            </Suspense>
+                        </Show>
                     }
                 >
                     <div class="key-toolbar card" role="toolbar" aria-label="Tombol bantu terminal">

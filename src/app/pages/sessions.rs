@@ -4,6 +4,7 @@ use leptos_router::{components::A, hooks::use_navigate};
 use crate::{
     app::{
         components::{
+            agy_card::AgyStatusCard,
             badges::{KindBadge, PermissionWarningBadge, StatusBadge},
             icons::IconRefresh,
             states::{AlertBanner, EmptyState, ListSkeleton},
@@ -103,13 +104,15 @@ pub fn SessionsPage() -> impl IntoView {
                 </div>
                 <Suspense fallback=|| ()>
                     {move || match system_res.get() {
-                        Some(Ok(st)) if st.full_permission_mode => view! {
+                        Some(Ok(st)) if st.interactive_full_permission => view! {
                             <PermissionWarningBadge/>
                         }.into_any(),
                         _ => ().into_any(),
                     }}
                 </Suspense>
             </div>
+
+            <AgyStatusCard compact=true/>
 
             {move || action_error.get().map(|msg| view! {
                 <AlertBanner message=msg variant="error"/>
@@ -222,15 +225,19 @@ fn render_session_card(
     let detail_href = format!("/sessions/{}", session.id);
     let close_id = session.id.clone();
 
-    let project_badge = match (&session.project_id, &session.project_dir_name) {
-        (Some(_), Some(dir)) => view! {
-            <span class="badge badge-project">{dir.clone()}</span>
+    let project_badge = if session.kind == "INSTALL" {
+        ().into_any()
+    } else {
+        match (&session.project_id, &session.project_dir_name) {
+            (Some(_), Some(dir)) => view! {
+                <span class="badge badge-project">{dir.clone()}</span>
+            }
+            .into_any(),
+            _ => view! {
+                <span class="badge badge-muted">"project dihapus"</span>
+            }
+            .into_any(),
         }
-        .into_any(),
-        _ => view! {
-            <span class="badge badge-muted">"project dihapus"</span>
-        }
-        .into_any(),
     };
 
     view! {

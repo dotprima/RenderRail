@@ -43,6 +43,16 @@ skip_auth_check = false
 auth_check_args = ["models"]
 auth_check_timeout_secs = 10
 
+[agy.install]
+# Perintah instalasi 1-klik (dipilih otomatis sesuai OS server; TIDAK PERNAH dari input user)
+linux = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+windows_powershell = "irm https://antigravity.google/cli/install.ps1 | iex"
+windows_cmd = "curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd"
+# "powershell" (default) atau "cmd"
+windows_shell = "powershell"
+# Timeout maksimum instalasi (detik)
+timeout_secs = 600
+
 [worker]
 concurrency = 1
 poll_interval_ms = 1000

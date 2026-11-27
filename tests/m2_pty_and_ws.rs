@@ -1,5 +1,7 @@
 #![cfg(feature = "ssr")]
 
+mod common;
+
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{routing::get, Router};
@@ -15,10 +17,11 @@ use renderrail::{
     ansi::sanitize_ansi,
     auth::{password, AuthService},
     config::{
-        AgyConfig, AppConfig, AuthSecrets, CleanupConfig, DatabaseConfig, PtyConfig, ServerConfig,
-        WorkerConfig, WorkspaceConfig,
+        AgyConfig, AgyInstallConfig, AppConfig, AuthSecrets, CleanupConfig, DatabaseConfig,
+        PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
     },
     db,
+    installer::AgyInstaller,
     protocol::{ClientWsMessage, ReplayAction, ReplayBuffer, ServerWsMessage, SessionMessageDto},
     pty::SessionManager,
     routes,
@@ -45,15 +48,10 @@ fn dummy_cli_path() -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn test_db_url() -> String {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "mysql://root:@127.0.0.1:3306/renderrail".to_string())
-}
-
 async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
-    let ws_root = std::env::temp_dir().join(format!("rr_m2_ws_{}", uuid::Uuid::new_v4().simple()));
+    let ws_root = common::temp_workspace_dir("rr_m2_ws");
+    let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
         server: ServerConfig {
             allowed_origins: vec!["http://127.0.0.1:3000".into()],
@@ -63,7 +61,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
             ..ServerConfig::default()
         },
         database: DatabaseConfig {
-            url: test_db_url(),
+            url: common::test_db_url(),
             max_connections: 6,
         },
         workspace: WorkspaceConfig {
@@ -80,6 +78,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
             skip_auth_check: true,
             auth_check_args: Vec::new(),
             auth_check_timeout_secs: 5,
+            install: AgyInstallConfig::default(),
         },
         worker: WorkerConfig::default(),
         pty,
@@ -90,9 +89,6 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         },
     });
 
-    let pool = db::connect_and_migrate(&config.database)
-        .await
-        .expect("db connect + migrate");
     let auth = Arc::new(AuthService::from_config(&config).expect("auth init"));
     let cookie_header = auth
         .issue_session_cookie()
@@ -101,7 +97,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         .next()
         .unwrap()
         .to_string();
-    let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
+    let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), config.clone()));
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).expect("workspace init"));
     let sessions = Arc::new(SessionManager::new(
         pool.clone(),
@@ -115,6 +111,13 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         sessions.clone(),
         agy_health.clone(),
     ));
+    let installer = Arc::new(AgyInstaller::new(
+        pool.clone(),
+        config.clone(),
+        sessions.clone(),
+        agy_health.clone(),
+        worker.clone(),
+    ));
 
     let state = AppState {
         leptos_options: LeptosOptions::builder().output_name("renderrail").build(),
@@ -125,6 +128,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         workspace,
         sessions,
         worker,
+        installer,
     };
 
     (state, cookie_header)

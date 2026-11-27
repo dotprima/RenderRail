@@ -1,5 +1,7 @@
 #![cfg(feature = "ssr")]
 
+mod common;
+
 use std::{collections::HashSet, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::task::JoinSet;
@@ -38,12 +40,6 @@ fn dummy_cli_path() -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn test_db_url() -> String {
-    dotenvy::dotenv().ok();
-    std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "mysql://root:@127.0.0.1:3306/renderrail".to_string())
-}
-
 fn build_v2_config(ws_root: PathBuf) -> AppConfig {
     let mut agy = AgyConfig::default();
     agy.binary = dummy_cli_path();
@@ -54,7 +50,7 @@ fn build_v2_config(ws_root: PathBuf) -> AppConfig {
     AppConfig {
         server: ServerConfig::default(),
         database: DatabaseConfig {
-            url: test_db_url(),
+            url: common::test_db_url(),
             max_connections: 8,
         },
         workspace: WorkspaceConfig {
@@ -155,7 +151,7 @@ async fn interactive_session_allocates_project_sets_cwd_and_passes_default_args(
     let _guard = V2_M2_MUTEX.lock().await;
     let ws_root = std::env::temp_dir().join(format!("rr_v2m2_int_{}", Uuid::new_v4().simple()));
     let cfg = Arc::new(build_v2_config(ws_root.clone()));
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
     let sessions = Arc::new(SessionManager::new(
         pool.clone(),
@@ -240,9 +236,9 @@ async fn headless_job_runs_in_project_cwd_and_enforces_strict_result_detector() 
     let _guard = V2_M2_MUTEX.lock().await;
     let ws_root = std::env::temp_dir().join(format!("rr_v2m2_job_{}", Uuid::new_v4().simple()));
     let cfg = Arc::new(build_v2_config(ws_root.clone()));
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
-    let agy_health = Arc::new(AgyHealthMonitor::new(cfg.clone()));
+    let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), cfg.clone()));
     let sessions = Arc::new(SessionManager::new(
         pool.clone(),
         cfg.clone(),
@@ -366,8 +362,8 @@ async fn headless_job_runs_in_project_cwd_and_enforces_strict_result_detector() 
 async fn parallel_project_allocation_skips_collision_and_reconciles_without_deleting() {
     let _guard = V2_M2_MUTEX.lock().await;
     let ws_root = std::env::temp_dir().join(format!("rr_v2m2_par_{}", Uuid::new_v4().simple()));
-    let cfg = build_v2_config(ws_root.clone());
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let _cfg = build_v2_config(ws_root.clone());
+    let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
 
     // Alokasikan 1 project untuk mengetahui nomor saat ini, lalu buat bentrokan di nomor berikutnya.
@@ -438,8 +434,8 @@ async fn parallel_project_allocation_skips_collision_and_reconciles_without_dele
 async fn project_rename_safe_delete_and_case_sensitive_drive_collation() {
     let _guard = V2_M2_MUTEX.lock().await;
     let ws_root = std::env::temp_dir().join(format!("rr_v2m2_del_{}", Uuid::new_v4().simple()));
-    let cfg = build_v2_config(ws_root.clone());
-    let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
+    let _cfg = build_v2_config(ws_root.clone());
+    let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
 
     let (proj, proj_dir) = workspace.allocate_new_project(Some("Awal")).await.unwrap();

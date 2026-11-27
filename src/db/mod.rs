@@ -2,6 +2,7 @@ pub mod jobs;
 pub mod messages;
 pub mod projects;
 pub mod sessions;
+pub mod settings;
 
 use std::time::Duration;
 

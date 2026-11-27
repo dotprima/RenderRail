@@ -47,7 +47,22 @@ impl SessionManager {
         self.sessions
             .read()
             .expect("session map lock poisoned")
-            .len()
+            .values()
+            .filter(|s| s.kind == "INTERACTIVE")
+            .count()
+    }
+
+    pub fn register_live(&self, session_id: String, live: Arc<LiveSession>) {
+        self.sessions
+            .write()
+            .expect("session map lock poisoned")
+            .insert(session_id, live);
+    }
+
+    pub fn unregister_live(&self, session_id: &str) {
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.remove(session_id);
+        }
     }
 
     pub async fn create_interactive_session(
@@ -104,9 +119,12 @@ impl SessionManager {
             None
         };
 
+        let effective_binary = crate::installer::resolve_effective_binary(&self.db, &self.config).await;
+
         let map_ref = self.sessions.clone();
         let live = match LiveSession::spawn_interactive(
             record.id.clone(),
+            &effective_binary,
             tmux_name.clone(),
             &project_dir,
             self.db.clone(),

@@ -109,7 +109,7 @@ pub async fn close_orphaned_job_sessions(pool: &MySqlPool) -> Result<u64, AppErr
     let res = sqlx::query(
         "UPDATE sessions
          SET status = 'CLOSED', closed_at = CURRENT_TIMESTAMP(3)
-         WHERE status = 'OPEN' AND kind = 'JOB'",
+         WHERE status = 'OPEN' AND kind IN ('JOB', 'INSTALL')",
     )
     .execute(pool)
     .await?;

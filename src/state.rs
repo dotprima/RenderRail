@@ -5,8 +5,8 @@ use leptos::config::LeptosOptions;
 use sqlx::MySqlPool;
 
 use crate::{
-    agy_check::AgyHealthMonitor, auth::AuthService, config::AppConfig, pty::SessionManager,
-    worker::JobWorker, workspace::ProjectWorkspace,
+    agy_check::AgyHealthMonitor, auth::AuthService, config::AppConfig, installer::AgyInstaller,
+    pty::SessionManager, worker::JobWorker, workspace::ProjectWorkspace,
 };
 
 #[derive(Clone, FromRef)]
@@ -19,4 +19,5 @@ pub struct AppState {
     pub workspace: Arc<ProjectWorkspace>,
     pub sessions: Arc<SessionManager>,
     pub worker: Arc<JobWorker>,
+    pub installer: Arc<AgyInstaller>,
 }

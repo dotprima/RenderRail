@@ -7,6 +7,39 @@ pub struct SystemStatusDto {
     pub agy_message: Option<String>,
     pub tmux_available: bool,
     pub full_permission_mode: bool,
+    pub interactive_full_permission: bool,
+    pub job_full_permission: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallOutcomeDto {
+    pub session_id: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub version: Option<String>,
+    pub resolved_binary: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyStatusDto {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub binary_path: String,
+    pub override_path: Option<String>,
+    pub server_os: String,
+    pub running_as_root: bool,
+    pub install_shell: String,
+    pub install_command: String,
+    pub install_timeout_secs: u64,
+    pub install_in_progress: bool,
+    pub active_install_session_id: Option<String>,
+    pub last_install_result: Option<InstallOutcomeDto>,
+    pub auth_ready: bool,
+    pub auth_skipped: bool,
+    pub auth_message: Option<String>,
+    pub interactive_full_permission: bool,
+    pub job_full_permission: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

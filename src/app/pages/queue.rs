@@ -165,7 +165,7 @@ pub fn QueuePage() -> impl IntoView {
                 </div>
                 <Suspense fallback=|| ()>
                     {move || match system_res.get() {
-                        Some(Ok(st)) if st.full_permission_mode => view! {
+                        Some(Ok(st)) if st.job_full_permission => view! {
                             <PermissionWarningBadge/>
                         }.into_any(),
                         _ => ().into_any(),

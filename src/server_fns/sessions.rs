@@ -56,7 +56,7 @@ pub async fn list_sessions(status_filter: Option<String>) -> Result<Vec<SessionD
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    let full_perm = state.config.agy.has_full_permission_flag();
+    let full_perm = state.config.agy.interactive_full_permission();
     Ok(rows.into_iter().map(|r| to_session_dto(r, full_perm)).collect())
 }
 
@@ -78,7 +78,13 @@ pub async fn get_session(id: String) -> Result<SessionDto, ServerFnError> {
         .map_err(|e| e.into_server_fn_error())?
         .ok_or_else(|| AppError::NotFound("Sesi tidak ditemukan".into()).into_server_fn_error())?;
 
-    let full_perm = state.config.agy.has_full_permission_flag();
+    let full_perm = if row.kind == "JOB" {
+        state.config.agy.job_full_permission()
+    } else if row.kind == "INTERACTIVE" {
+        state.config.agy.interactive_full_permission()
+    } else {
+        false
+    };
     Ok(to_session_dto(row, full_perm))
 }
 
@@ -133,7 +139,7 @@ pub async fn create_session(
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    let full_perm = state.config.agy.has_full_permission_flag();
+    let full_perm = state.config.agy.interactive_full_permission();
     Ok(to_session_dto(record, full_perm))
 }
 

@@ -14,6 +14,8 @@ pub mod db;
 #[cfg(feature = "ssr")]
 pub mod error;
 #[cfg(feature = "ssr")]
+pub mod installer;
+#[cfg(feature = "ssr")]
 pub mod pty;
 #[cfg(feature = "ssr")]
 pub mod routes;

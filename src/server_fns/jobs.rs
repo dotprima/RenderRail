@@ -76,7 +76,7 @@ pub async fn list_jobs(status_filter: Option<String>) -> Result<Vec<JobDto>, Ser
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    let full_perm = state.config.agy.has_full_permission_flag();
+    let full_perm = state.config.agy.job_full_permission();
     Ok(rows.into_iter().map(|r| to_job_dto(r, full_perm)).collect())
 }
 
@@ -144,7 +144,7 @@ pub async fn create_job(
     .map_err(|e| e.into_server_fn_error())?;
     state.worker.notify_new_job();
 
-    let full_perm = state.config.agy.has_full_permission_flag();
+    let full_perm = state.config.agy.job_full_permission();
     Ok(to_job_dto(record, full_perm))
 }
 
