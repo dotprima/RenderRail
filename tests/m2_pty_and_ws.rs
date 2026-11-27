@@ -22,6 +22,7 @@ use renderrail::{
     pty::SessionManager,
     routes,
     state::AppState,
+    worker::JobWorker,
 };
 
 fn dummy_cli_path() -> String {
@@ -91,6 +92,11 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         .unwrap()
         .to_string();
     let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
+    let worker = Arc::new(JobWorker::new(
+        pool.clone(),
+        config.clone(),
+        sessions.clone(),
+    ));
 
     let state = AppState {
         leptos_options: LeptosOptions::builder().output_name("renderrail").build(),
@@ -98,6 +104,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         db: pool,
         auth,
         sessions,
+        worker,
     };
 
     (state, cookie_header)

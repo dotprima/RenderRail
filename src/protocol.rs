@@ -10,6 +10,23 @@ pub struct SessionDto {
     pub closed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobDto {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub prompt: String,
+    pub status: String,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub has_output: bool,
+    pub output_filename: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub duration_secs: Option<i64>,
+}
+
 /// Pesan sesi yang digunakan pada API riwayat dan WebSocket.
 /// - Untuk sesi `INTERACTIVE`: `data_b64` berisi byte mentah PTY (base64).
 /// - Untuk sesi `JOB` (headless stream-json): `content` berisi teks/event terstruktur.

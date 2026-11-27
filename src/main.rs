@@ -27,6 +27,7 @@ mod server {
         pty::SessionManager,
         routes,
         state::AppState,
+        worker::JobWorker,
     };
 
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -61,6 +62,12 @@ mod server {
         let pool = db::connect_and_migrate(&config.database).await?;
         let auth = Arc::new(AuthService::from_config(&config)?);
         let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
+        let worker = Arc::new(JobWorker::new(
+            pool.clone(),
+            config.clone(),
+            sessions.clone(),
+        ));
+        worker.start();
 
         let mut conf = get_configuration(None)?;
         conf.leptos_options.site_addr = addr;
@@ -72,6 +79,7 @@ mod server {
             db: pool,
             auth,
             sessions: sessions.clone(),
+            worker: worker.clone(),
         };
 
         let leptos_routes = generate_route_list(App);
@@ -79,6 +87,10 @@ mod server {
         let app = Router::new()
             .route("/healthz", get(routes::health::healthz))
             .route("/ws/sessions/{id}", get(routes::ws::session_ws))
+            .route(
+                "/api/jobs/{id}/download",
+                get(routes::download::download_job_output),
+            )
             .route(
                 "/api/{*fn_name}",
                 get(server_fn_handler).post(server_fn_handler),
@@ -98,7 +110,8 @@ mod server {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
-        tracing::info!("Shutdown diterima, melakukan flush akhir sesi aktif...");
+        tracing::info!("Shutdown diterima, menghentikan worker dan flush sesi aktif...");
+        worker.shutdown();
         sessions.shutdown_graceful().await;
         tracing::info!("RenderRail berhenti dengan bersih");
 

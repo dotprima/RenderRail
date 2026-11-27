@@ -5,16 +5,18 @@ use std::{
 
 use chrono::Utc;
 use sqlx::MySqlPool;
+use tokio::sync::broadcast;
 
 use crate::{
     config::AppConfig,
     db::{self, sessions::SessionRecord},
     error::AppError,
-    pty::session::LiveSession,
+    pty::session::{LiveSession, SessionEvent},
 };
 
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, Arc<LiveSession>>>>,
+    readonly_streams: Arc<RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     db: MySqlPool,
     config: Arc<AppConfig>,
 }
@@ -23,6 +25,7 @@ impl SessionManager {
     pub fn new(db: MySqlPool, config: Arc<AppConfig>) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            readonly_streams: Arc::new(RwLock::new(HashMap::new())),
             db,
             config,
         }
@@ -79,6 +82,38 @@ impl SessionManager {
             .expect("session map lock poisoned")
             .get(id)
             .cloned()
+    }
+
+    /// Mendaftarkan broadcast stream read-only untuk sesi `JOB` agar bisa ditonton live via WS.
+    pub fn register_readonly_stream(
+        &self,
+        session_id: String,
+        capacity: usize,
+    ) -> broadcast::Sender<SessionEvent> {
+        let (tx, _) = broadcast::channel(capacity.max(32));
+        self.readonly_streams
+            .write()
+            .expect("readonly streams lock poisoned")
+            .insert(session_id, tx.clone());
+        tx
+    }
+
+    pub fn unregister_readonly_stream(&self, session_id: &str) {
+        self.readonly_streams
+            .write()
+            .expect("readonly streams lock poisoned")
+            .remove(session_id);
+    }
+
+    pub fn subscribe_any(&self, session_id: &str) -> Option<broadcast::Receiver<SessionEvent>> {
+        if let Some(live) = self.get_live(session_id) {
+            return Some(live.subscribe());
+        }
+        self.readonly_streams
+            .read()
+            .expect("readonly streams lock poisoned")
+            .get(session_id)
+            .map(|tx| tx.subscribe())
     }
 
     pub async fn close_session(&self, id: &str) -> Result<(), AppError> {

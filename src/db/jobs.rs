@@ -54,17 +54,36 @@ pub async fn get_by_id(pool: &MySqlPool, id: &str) -> Result<Option<JobRecord>, 
     Ok(row)
 }
 
-pub async fn list(pool: &MySqlPool, limit: i64) -> Result<Vec<JobRecord>, AppError> {
-    let rows = sqlx::query_as::<_, JobRecord>(
-        "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
-                created_at, started_at, finished_at
-         FROM jobs
-         ORDER BY created_at DESC
-         LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+pub async fn list(
+    pool: &MySqlPool,
+    status_filter: Option<&str>,
+    limit: i64,
+) -> Result<Vec<JobRecord>, AppError> {
+    let rows = if let Some(status) = status_filter {
+        sqlx::query_as::<_, JobRecord>(
+            "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
+                    created_at, started_at, finished_at
+             FROM jobs
+             WHERE status = ?
+             ORDER BY created_at DESC
+             LIMIT ?",
+        )
+        .bind(status)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, JobRecord>(
+            "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
+                    created_at, started_at, finished_at
+             FROM jobs
+             ORDER BY created_at DESC
+             LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
     Ok(rows)
 }
 
@@ -92,6 +111,7 @@ pub async fn claim_next_pending(pool: &MySqlPool) -> Result<Option<JobRecord>, A
          SET status = 'PROCESSING',
              attempts = attempts + 1,
              started_at = CURRENT_TIMESTAMP(3),
+             finished_at = NULL,
              error = NULL
          WHERE id = ?",
     )
@@ -104,4 +124,101 @@ pub async fn claim_next_pending(pool: &MySqlPool) -> Result<Option<JobRecord>, A
     job.status = "PROCESSING".to_string();
     job.attempts += 1;
     Ok(Some(job))
+}
+
+pub async fn attach_session(
+    pool: &MySqlPool,
+    job_id: &str,
+    session_id: &str,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE jobs SET session_id = ? WHERE id = ?")
+        .bind(session_id)
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn mark_completed(
+    pool: &MySqlPool,
+    job_id: &str,
+    output_path: Option<&str>,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE jobs
+         SET status = 'COMPLETED',
+             output_path = ?,
+             error = NULL,
+             finished_at = CURRENT_TIMESTAMP(3)
+         WHERE id = ? AND status = 'PROCESSING'",
+    )
+    .bind(output_path)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_failed(pool: &MySqlPool, job_id: &str, error_msg: &str) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE jobs
+         SET status = 'FAILED',
+             error = ?,
+             finished_at = CURRENT_TIMESTAMP(3)
+         WHERE id = ? AND status = 'PROCESSING'",
+    )
+    .bind(error_msg)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn requeue_for_retry(
+    pool: &MySqlPool,
+    job_id: &str,
+    last_error: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE jobs
+         SET status = 'PENDING',
+             error = ?,
+             finished_at = NULL
+         WHERE id = ? AND status = 'PROCESSING'",
+    )
+    .bind(last_error)
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn mark_cancelled(pool: &MySqlPool, job_id: &str) -> Result<u64, AppError> {
+    let res = sqlx::query(
+        "UPDATE jobs
+         SET status = 'CANCELLED',
+             finished_at = CURRENT_TIMESTAMP(3)
+         WHERE id = ? AND status IN ('PENDING', 'PROCESSING')",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn reset_for_manual_retry(pool: &MySqlPool, job_id: &str) -> Result<u64, AppError> {
+    let res = sqlx::query(
+        "UPDATE jobs
+         SET status = 'PENDING',
+             attempts = 0,
+             output_path = NULL,
+             error = NULL,
+             started_at = NULL,
+             finished_at = NULL
+         WHERE id = ? AND status IN ('FAILED', 'CANCELLED')",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }

@@ -58,8 +58,7 @@ async fn handle_socket(
     let max_ws_bytes = state.config.server.max_ws_message_bytes;
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    let live = state.sessions.get_live(&session.id);
-    let mut live_rx = live.as_ref().map(|s| s.subscribe());
+    let mut live_rx = state.sessions.subscribe_any(&session.id);
 
     let mut sent_seq = match send_replay(
         &mut ws_tx,
@@ -76,7 +75,7 @@ async fn handle_socket(
         Err(()) => return,
     };
 
-    if session.status != "OPEN" || live.is_none() {
+    if session.status != "OPEN" || live_rx.is_none() {
         let status = if session.status == "OPEN" {
             "DISCONNECTED".to_string()
         } else {

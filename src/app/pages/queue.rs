@@ -1,19 +1,312 @@
 use leptos::prelude::*;
+use leptos_router::components::A;
 
-use crate::app::layout::AppLayout;
+use crate::{
+    app::layout::AppLayout,
+    protocol::JobDto,
+    server_fns::jobs::{cancel_job, create_job, list_jobs, retry_job},
+};
 
 #[component]
 pub fn QueuePage() -> impl IntoView {
+    let status_filter = RwSignal::new(String::from("ALL"));
+    let refresh_tick = RwSignal::new(0u64);
+    let prompt_input = RwSignal::new(String::new());
+    let max_attempts_input = RwSignal::new(String::from("3"));
+    let action_error = RwSignal::new(Option::<String>::None);
+
+    let jobs_res = Resource::new(
+        move || (status_filter.get(), refresh_tick.get()),
+        |(filter, _)| async move {
+            let opt = if filter == "ALL" { None } else { Some(filter) };
+            list_jobs(opt).await
+        },
+    );
+
+    // Polling ringan tiap 3 detik saat halaman antrean terbuka agar status PROCESSING/PENDING live.
+    #[cfg(feature = "hydrate")]
+    {
+        use wasm_bindgen::{closure::Closure, JsCast};
+
+        let timer_handle: StoredValue<Option<i32>, LocalStorage> = StoredValue::new_local(None);
+        let cb_holder: StoredValue<Option<Closure<dyn FnMut()>>, LocalStorage> =
+            StoredValue::new_local(None);
+
+        Effect::new(move |_| {
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                refresh_tick.update(|v| *v += 1);
+            });
+            if let Some(win) = web_sys::window() {
+                if let Ok(id) = win.set_interval_with_callback_and_timeout_and_arguments_0(
+                    cb.as_ref().unchecked_ref(),
+                    3000,
+                ) {
+                    timer_handle.set_value(Some(id));
+                }
+            }
+            cb_holder.set_value(Some(cb));
+        });
+
+        on_cleanup(move || {
+            timer_handle.with_value(|h| {
+                if let Some(id) = *h {
+                    if let Some(win) = web_sys::window() {
+                        win.clear_interval_with_handle(id);
+                    }
+                }
+            });
+            cb_holder.set_value(None);
+        });
+    }
+
+    let create_action = Action::new(move |(prompt, max_attempts): &(String, Option<u32>)| {
+        let prompt = prompt.clone();
+        let max_attempts = *max_attempts;
+        async move { create_job(prompt, max_attempts).await }
+    });
+
+    let cancel_action = Action::new(move |id: &String| {
+        let id = id.clone();
+        async move { cancel_job(id).await }
+    });
+
+    let retry_action = Action::new(move |id: &String| {
+        let id = id.clone();
+        async move { retry_job(id).await }
+    });
+
+    Effect::new(move |_| {
+        if let Some(result) = create_action.value().get() {
+            match result {
+                Ok(_) => {
+                    action_error.set(None);
+                    prompt_input.set(String::new());
+                    refresh_tick.update(|v| *v += 1);
+                }
+                Err(err) => action_error.set(Some(clean_error(&err))),
+            }
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(result) = cancel_action.value().get() {
+            match result {
+                Ok(()) => {
+                    action_error.set(None);
+                    refresh_tick.update(|v| *v += 1);
+                }
+                Err(err) => action_error.set(Some(clean_error(&err))),
+            }
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(result) = retry_action.value().get() {
+            match result {
+                Ok(()) => {
+                    action_error.set(None);
+                    refresh_tick.update(|v| *v += 1);
+                }
+                Err(err) => action_error.set(Some(clean_error(&err))),
+            }
+        }
+    });
+
+    let on_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let prompt = prompt_input.get().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let max_att = max_attempts_input.get().trim().parse::<u32>().ok();
+        create_action.dispatch((prompt, max_att));
+    };
+
     view! {
         <AppLayout>
             <div class="page-header">
-                <h1 class="page-title">"Antrean Job"</h1>
+                <div>
+                    <h1 class="page-title">"Antrean Job"</h1>
+                    <p class="muted">"Setiap job dijalankan sebagai proses agy headless tersendiri secara berurutan."</p>
+                </div>
             </div>
-            <div class="card">
-                <p class="muted">
-                    "Skema tabel antrean sudah termigrasi. Worker antrean agy headless dan daftar job akan diaktifkan pada M3."
-                </p>
+
+            {move || action_error.get().map(|msg| view! {
+                <div class="alert alert-error" role="alert">{msg}</div>
+            })}
+
+            <form class="card job-form" on:submit=on_submit>
+                <div class="form-group">
+                    <label class="form-label" for="job-prompt">"Prompt Video / Workflow"</label>
+                    <textarea
+                        id="job-prompt"
+                        class="textarea"
+                        rows="3"
+                        placeholder="Masukkan instruksi pembuatan video untuk agy..."
+                        prop:value=move || prompt_input.get()
+                        on:input=move |ev| prompt_input.set(event_target_value(&ev))
+                        required
+                    />
+                </div>
+                <div class="job-form-footer">
+                    <div class="attempts-field">
+                        <label class="form-label" for="job-attempts">"Maks. percobaan"</label>
+                        <input
+                            id="job-attempts"
+                            type="number"
+                            min="1"
+                            max="10"
+                            class="input input-sm"
+                            prop:value=move || max_attempts_input.get()
+                            on:input=move |ev| max_attempts_input.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <button
+                        type="submit"
+                        class="btn btn-primary"
+                        disabled=move || create_action.pending().get()
+                    >
+                        {move || if create_action.pending().get() { "Menambahkan..." } else { "Tambah ke Antrean" }}
+                    </button>
+                </div>
+            </form>
+
+            <div class="filter-bar">
+                {["ALL", "PENDING", "PROCESSING", "COMPLETED", "FAILED", "CANCELLED"].into_iter().map(|st| {
+                    let label = if st == "ALL" { "Semua" } else { st };
+                    view! {
+                        <button
+                            type="button"
+                            class=move || if status_filter.get() == st { "chip chip-active" } else { "chip" }
+                            on:click=move |_| status_filter.set(st.to_string())
+                        >
+                            {label}
+                        </button>
+                    }
+                }).collect_view()}
+                <button
+                    type="button"
+                    class="chip"
+                    on:click=move |_| refresh_tick.update(|v| *v += 1)
+                >
+                    "Muat ulang"
+                </button>
             </div>
+
+            <Suspense fallback=|| view! { <div class="card muted">"Memuat daftar job..."</div> }>
+                {move || match jobs_res.get() {
+                    Some(Ok(list)) if list.is_empty() => view! {
+                        <div class="card muted">"Belum ada job pada filter ini."</div>
+                    }.into_any(),
+                    Some(Ok(list)) => view! {
+                        <div class="job-list">
+                            {list.into_iter().map(|j| render_job_card(j, cancel_action, retry_action)).collect_view()}
+                        </div>
+                    }.into_any(),
+                    Some(Err(err)) => view! {
+                        <div class="alert alert-error">{clean_error(&err)}</div>
+                    }.into_any(),
+                    None => view! { <div class="card muted">"Memuat..."</div> }.into_any(),
+                }}
+            </Suspense>
         </AppLayout>
     }
+}
+
+fn render_job_card(
+    job: JobDto,
+    cancel_action: Action<String, Result<(), ServerFnError>>,
+    retry_action: Action<String, Result<(), ServerFnError>>,
+) -> impl IntoView {
+    let badge_class = match job.status.as_str() {
+        "COMPLETED" => "badge badge-completed",
+        "PROCESSING" | "PENDING" => "badge badge-processing",
+        "CANCELLED" => "badge badge-neutral",
+        _ => "badge badge-failed",
+    };
+
+    let can_cancel = matches!(job.status.as_str(), "PENDING" | "PROCESSING");
+    let can_retry = matches!(job.status.as_str(), "FAILED" | "CANCELLED");
+    let can_download = job.status == "COMPLETED" && job.has_output;
+
+    let duration_label = job.duration_secs.map(format_duration);
+    let download_href = format!("/api/jobs/{}/download", job.id);
+    let download_label = job
+        .output_filename
+        .as_deref()
+        .map(|n| format!("Unduh ({n})"))
+        .unwrap_or_else(|| "Unduh Hasil".to_string());
+
+    let cancel_id = job.id.clone();
+    let retry_id = job.id.clone();
+    let log_href = job.session_id.as_ref().map(|sid| format!("/sessions/{sid}"));
+
+    view! {
+        <div class="card job-card">
+            <div class="job-card-top">
+                <div class="job-badges">
+                    <span class=badge_class>{job.status}</span>
+                    <span class="badge badge-neutral">
+                        {format!("Percobaan {}/{}", job.attempts, job.max_attempts)}
+                    </span>
+                    {duration_label.map(|d| view! { <span class="muted">{d}</span> })}
+                </div>
+                <span class="muted session-meta">{job.created_at} " UTC"</span>
+            </div>
+
+            <p class="job-prompt">{job.prompt}</p>
+
+            {job.error.map(|err| view! {
+                <div class="job-error">{err}</div>
+            })}
+
+            <div class="job-card-actions">
+                {log_href.map(|href| view! {
+                    <A href=href attr:class="btn btn-sm">"Lihat Log"</A>
+                })}
+                {can_download.then(move || view! {
+                    <a href=download_href class="btn btn-primary btn-sm" target="_blank" rel="noopener">
+                        {download_label}
+                    </a>
+                })}
+                {can_retry.then(move || view! {
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled=move || retry_action.pending().get()
+                        on:click=move |_| { retry_action.dispatch(retry_id.clone()); }
+                    >
+                        "Ulangi"
+                    </button>
+                })}
+                {can_cancel.then(move || view! {
+                    <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        disabled=move || cancel_action.pending().get()
+                        on:click=move |_| { cancel_action.dispatch(cancel_id.clone()); }
+                    >
+                        "Batalkan"
+                    </button>
+                })}
+            </div>
+        </div>
+    }
+}
+
+fn format_duration(secs: i64) -> String {
+    if secs < 60 {
+        format!("{secs}d")
+    } else if secs < 3600 {
+        format!("{}m {}d", secs / 60, secs % 60)
+    } else {
+        format!("{}j {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn clean_error(err: &ServerFnError) -> String {
+    let msg = err.to_string();
+    msg.strip_prefix("error running server function: ")
+        .unwrap_or(&msg)
+        .to_string()
 }
