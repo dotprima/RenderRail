@@ -3,7 +3,19 @@ use leptos::prelude::*;
 use crate::protocol::{SessionDto, SessionMessageDto};
 
 #[cfg(feature = "ssr")]
-fn to_session_dto(row: crate::db::sessions::SessionRecord, full_permission_mode: bool) -> SessionDto {
+fn to_session_dto(row: crate::db::sessions::SessionRecord, cfg: &crate::config::AgyConfig) -> SessionDto {
+    let full_permission_mode = match row.kind.as_str() {
+        "JOB" => cfg.job_full_permission(),
+        "INTERACTIVE" => {
+            if row.resume_count > 0 {
+                cfg.resume_full_permission()
+            } else {
+                cfg.interactive_full_permission()
+            }
+        }
+        _ => false,
+    };
+
     SessionDto {
         id: row.id,
         name: row.name,
@@ -12,6 +24,13 @@ fn to_session_dto(row: crate::db::sessions::SessionRecord, full_permission_mode:
         project_id: row.project_id,
         project_name: row.project_name,
         project_dir_name: row.project_dir_name,
+        agy_conversation_id: row.agy_conversation_id,
+        resume_count: row.resume_count.max(0) as u32,
+        last_resumed_at: row
+            .last_resumed_at
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()),
+        project_interactive_session_count: row.project_interactive_session_count,
+        resume_uses_continue_flag: cfg.resume_uses_continue_flag(),
         full_permission_mode,
         created_at: row.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
         closed_at: row
@@ -56,8 +75,10 @@ pub async fn list_sessions(status_filter: Option<String>) -> Result<Vec<SessionD
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    let full_perm = state.config.agy.interactive_full_permission();
-    Ok(rows.into_iter().map(|r| to_session_dto(r, full_perm)).collect())
+    Ok(rows
+        .into_iter()
+        .map(|r| to_session_dto(r, &state.config.agy))
+        .collect())
 }
 
 #[server(GetSession, "/api")]
@@ -78,14 +99,7 @@ pub async fn get_session(id: String) -> Result<SessionDto, ServerFnError> {
         .map_err(|e| e.into_server_fn_error())?
         .ok_or_else(|| AppError::NotFound("Sesi tidak ditemukan".into()).into_server_fn_error())?;
 
-    let full_perm = if row.kind == "JOB" {
-        state.config.agy.job_full_permission()
-    } else if row.kind == "INTERACTIVE" {
-        state.config.agy.interactive_full_permission()
-    } else {
-        false
-    };
-    Ok(to_session_dto(row, full_perm))
+    Ok(to_session_dto(row, &state.config.agy))
 }
 
 #[server(GetSessionHistory, "/api")]
@@ -139,8 +153,59 @@ pub async fn create_session(
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    let full_perm = state.config.agy.interactive_full_permission();
-    Ok(to_session_dto(record, full_perm))
+    Ok(to_session_dto(record, &state.config.agy))
+}
+
+#[server(ResumeSession, "/api")]
+pub async fn resume_session(id: String) -> Result<SessionDto, ServerFnError> {
+    use axum::http::HeaderMap;
+
+    use crate::state::AppState;
+
+    let state = expect_context::<AppState>();
+    let headers = leptos_axum::extract::<HeaderMap>().await?;
+    state
+        .auth
+        .require_authenticated(&headers)
+        .map_err(|e| e.into_server_fn_error())?;
+    state
+        .auth
+        .require_origin(&headers)
+        .map_err(|e| e.into_server_fn_error())?;
+
+    let record = state
+        .sessions
+        .resume_interactive_session(&id)
+        .await
+        .map_err(|e| e.into_server_fn_error())?;
+
+    Ok(to_session_dto(record, &state.config.agy))
+}
+
+#[server(ContinueJobSession, "/api")]
+pub async fn continue_job_session(id: String) -> Result<SessionDto, ServerFnError> {
+    use axum::http::HeaderMap;
+
+    use crate::state::AppState;
+
+    let state = expect_context::<AppState>();
+    let headers = leptos_axum::extract::<HeaderMap>().await?;
+    state
+        .auth
+        .require_authenticated(&headers)
+        .map_err(|e| e.into_server_fn_error())?;
+    state
+        .auth
+        .require_origin(&headers)
+        .map_err(|e| e.into_server_fn_error())?;
+
+    let record = state
+        .sessions
+        .continue_job_in_new_session(&id)
+        .await
+        .map_err(|e| e.into_server_fn_error())?;
+
+    Ok(to_session_dto(record, &state.config.agy))
 }
 
 #[server(CloseSession, "/api")]

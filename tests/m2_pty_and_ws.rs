@@ -72,6 +72,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
             binary: dummy_cli_path(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             default_args: Vec::new(),
+            resume_args: Vec::new(),
             job_args: Vec::new(),
             use_tmux: false,
             close_timeout_secs: 2,

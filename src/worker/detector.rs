@@ -312,6 +312,7 @@ fn detect_output_candidate(ctx: &DetectionContext) -> Option<PathBuf> {
 
 #[derive(Debug, Default)]
 pub struct ParsedStreamEvent {
+    pub conversation_id: Option<String>,
     pub output_path: Option<String>,
     pub error_message: Option<String>,
     /// True jika event `result` secara eksplisit menyatakan gagal (`status: ERROR` atau `finished_reason: error`).
@@ -330,6 +331,18 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
     };
 
     let mut out = ParsedStreamEvent::default();
+
+    // Ekstrak conversation_id dari event `init` / top-level atau `result.conversation_id`.
+    if let Some(cid) = val
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .or_else(|| val.pointer("/result/conversation_id").and_then(Value::as_str))
+    {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() && trimmed.chars().count() <= 64 {
+            out.conversation_id = Some(trimmed.to_string());
+        }
+    }
 
     // 1. Format top-level langsung (generik / dummy_cli)
     for key in ["output_path", "file_path", "video_path"] {

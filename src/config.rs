@@ -148,6 +148,7 @@ pub struct AgyConfig {
     pub working_dir: PathBuf,
     #[serde(alias = "interactive_args")]
     pub default_args: Vec<String>,
+    pub resume_args: Vec<String>,
     pub job_args: Vec<String>,
     pub use_tmux: bool,
     pub close_timeout_secs: u64,
@@ -166,6 +167,18 @@ impl AgyConfig {
             .any(|a| a == "--dangerously-skip-permissions")
     }
 
+    pub fn resume_full_permission(&self) -> bool {
+        self.resume_args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions")
+    }
+
+    pub fn resume_uses_continue_flag(&self) -> bool {
+        self.resume_args
+            .iter()
+            .any(|a| a == "-c" || a == "--continue")
+    }
+
     pub fn job_full_permission(&self) -> bool {
         self.job_args
             .iter()
@@ -173,7 +186,9 @@ impl AgyConfig {
     }
 
     pub fn has_full_permission_flag(&self) -> bool {
-        self.interactive_full_permission() || self.job_full_permission()
+        self.interactive_full_permission()
+            || self.resume_full_permission()
+            || self.job_full_permission()
     }
 }
 
@@ -183,6 +198,10 @@ impl Default for AgyConfig {
             binary: "agy".to_string(),
             working_dir: PathBuf::from("."),
             default_args: vec!["--dangerously-skip-permissions".to_string()],
+            resume_args: vec![
+                "--dangerously-skip-permissions".to_string(),
+                "-c".to_string(),
+            ],
             job_args: vec![
                 "--dangerously-skip-permissions".to_string(),
                 "--output-format".to_string(),

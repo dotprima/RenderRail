@@ -74,6 +74,7 @@ async fn setup_drive_state(with_rename_hook: bool) -> (AppState, String) {
             binary: dummy_cli_path(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             default_args: Vec::new(),
+            resume_args: Vec::new(),
             job_args: vec!["--output-format".into(), "stream-json".into()],
             use_tmux: false,
             close_timeout_secs: 2,

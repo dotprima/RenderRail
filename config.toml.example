@@ -33,6 +33,9 @@ working_dir = "."
 # tanpa konfirmasi dan bisa mengakses path di luar folder project. Jalankan RenderRail di bawah
 # user Linux terbatas atau container di produksi.
 default_args = ["--dangerously-skip-permissions"]
+# Argumen default saat melanjutkan sesi interaktif CLOSED/DISCONNECTED (cwd = folder project-N).
+# Hasil probe agy 1.5.18: `-c` melanjutkan percakapan terakhir per direktori (cwd).
+resume_args = ["--dangerously-skip-permissions", "-c"]
 # Argumen default job queue headless (-p <prompt> ditambahkan otomatis tanpa shell, cwd = folder project-N).
 job_args = ["--dangerously-skip-permissions", "--output-format", "stream-json"]
 # Aktif di Linux/Unix bila fitur tmux diaktifkan

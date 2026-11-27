@@ -45,6 +45,7 @@ fn build_installer_config(
             binary: missing_bin,
             working_dir: ws_root,
             default_args: vec!["--dangerously-skip-permissions".into()],
+            resume_args: vec!["--dangerously-skip-permissions".into(), "-c".into()],
             job_args: vec![
                 "--dangerously-skip-permissions".into(),
                 "--output-format".into(),

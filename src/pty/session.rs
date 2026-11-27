@@ -67,12 +67,40 @@ impl LiveSession {
         config: Arc<AppConfig>,
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
-        let cmd = build_spawn_command(&config, binary, tmux_name.as_deref(), working_dir);
+        let args = config.agy.default_args.clone();
+        Self::spawn_interactive_with_args(
+            session_id,
+            binary,
+            &args,
+            tmux_name,
+            working_dir,
+            None,
+            db,
+            config,
+            on_closed,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_interactive_with_args(
+        session_id: String,
+        binary: &str,
+        args: &[String],
+        tmux_name: Option<String>,
+        working_dir: &Path,
+        initial_marker: Option<Vec<u8>>,
+        db: MySqlPool,
+        config: Arc<AppConfig>,
+        on_closed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<Arc<Self>, AppError> {
+        let cmd = build_spawn_command(binary, args, tmux_name.as_deref(), working_dir);
         Self::spawn_with_command(
             session_id,
             "INTERACTIVE".to_string(),
             tmux_name,
             cmd,
+            initial_marker,
             db,
             config,
             move |sid, _exit_code| on_closed(sid),
@@ -92,6 +120,7 @@ impl LiveSession {
             "INSTALL".to_string(),
             None,
             cmd,
+            None,
             db,
             config,
             on_finished,
@@ -107,12 +136,25 @@ impl LiveSession {
         config: Arc<AppConfig>,
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
+        Self::reattach_tmux_with_marker(session_id, tmux_name, None, db, config, on_closed).await
+    }
+
+    #[cfg(all(unix, feature = "tmux"))]
+    pub async fn reattach_tmux_with_marker(
+        session_id: String,
+        tmux_name: String,
+        initial_marker: Option<Vec<u8>>,
+        db: MySqlPool,
+        config: Arc<AppConfig>,
+        on_closed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<Arc<Self>, AppError> {
         let cmd = tmux::build_attach_command(&tmux_name);
         Self::spawn_with_command(
             session_id,
             "INTERACTIVE".to_string(),
             Some(tmux_name),
             cmd,
+            initial_marker,
             db,
             config,
             move |sid, _exit_code| on_closed(sid),
@@ -126,6 +168,7 @@ impl LiveSession {
         kind: String,
         tmux_name: Option<String>,
         cmd: CommandBuilder,
+        initial_marker: Option<Vec<u8>>,
         db: MySqlPool,
         config: Arc<AppConfig>,
         on_closed: impl FnOnce(String, Option<i32>) + Send + 'static,
@@ -171,6 +214,18 @@ impl LiveSession {
             config.pty.max_history_bytes,
         )
         .await?;
+
+        // Sisipkan penanda pemisah (mis. ESC c + garis resume) lewat penulis tunggal batcher
+        // sebelum reader PTY mulai membaca output proses baru.
+        if let Some(marker_bytes) = initial_marker {
+            if !marker_bytes.is_empty() {
+                let _ = batcher.tx.send(BatchInput::Output(marker_bytes)).await;
+                let (flush_tx, flush_rx) = oneshot::channel();
+                if batcher.tx.send(BatchInput::Flush(flush_tx)).await.is_ok() {
+                    let _ = flush_rx.await;
+                }
+            }
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(128);
         let (actor_done_tx, actor_done_rx) = oneshot::channel::<Option<i32>>();
@@ -368,26 +423,21 @@ impl Drop for LiveSession {
 }
 
 fn build_spawn_command(
-    config: &AppConfig,
     binary: &str,
+    args: &[String],
     tmux_name: Option<&str>,
     working_dir: &Path,
 ) -> CommandBuilder {
     #[cfg(all(unix, feature = "tmux"))]
     if let Some(tname) = tmux_name {
-        return tmux::build_new_session_command(
-            tname,
-            binary,
-            &config.agy.default_args,
-            working_dir,
-        );
+        return tmux::build_new_session_command(tname, binary, args, working_dir);
     }
 
     #[cfg(not(all(unix, feature = "tmux")))]
     let _ = tmux_name;
 
     let mut cmd = CommandBuilder::new(binary);
-    cmd.args(&config.agy.default_args);
+    cmd.args(args);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     if working_dir.exists() {

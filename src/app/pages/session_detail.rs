@@ -14,9 +14,11 @@ use crate::{
         },
         layout::{AppLayout, HeaderConnBadge, HeaderConnTone, ShellConnectionContext},
     },
-    protocol::SessionMessageDto,
+    protocol::{SessionDto, SessionMessageDto},
     server_fns::{
-        sessions::{close_session, create_session, get_session},
+        sessions::{
+            close_session, continue_job_session, create_session, get_session, resume_session,
+        },
         system::{cancel_agy_install, get_agy_status},
     },
 };
@@ -107,6 +109,9 @@ pub fn SessionDetailPage() -> impl IntoView {
     let session_status = RwSignal::new(String::from("OPEN"));
     let session_kind = RwSignal::new(String::from("INTERACTIVE"));
     let session_project_id = RwSignal::new(Option::<u64>::None);
+    let session_reload_tick = RwSignal::new(0u64);
+    let ws_reconnect_tick = RwSignal::new(0u64);
+    let confirm_resume = RwSignal::new(Option::<SessionDto>::None);
     let files_collapsed = RwSignal::new(false);
     let mobile_tab = RwSignal::new("terminal");
     let conn_state = RwSignal::new(ConnState::Connecting);
@@ -146,12 +151,15 @@ pub fn SessionDetailPage() -> impl IntoView {
         }
     });
 
-    let session_res = Resource::new(session_id, |id| async move {
-        if id.is_empty() {
-            return Err(ServerFnError::new("ID sesi tidak valid"));
-        }
-        get_session(id).await
-    });
+    let session_res = Resource::new(
+        move || (session_id(), session_reload_tick.get()),
+        |(id, _)| async move {
+            if id.is_empty() {
+                return Err(ServerFnError::new("ID sesi tidak valid"));
+            }
+            get_session(id).await
+        },
+    );
 
     Effect::new(move |_| {
         if let Some(Ok(sess)) = session_res.get() {
@@ -166,10 +174,21 @@ pub fn SessionDetailPage() -> impl IntoView {
         async move { close_session(id).await }
     });
 
+    let resume_action = Action::new(move |id: &String| {
+        let id = id.clone();
+        async move { resume_session(id).await }
+    });
+
+    let continue_job_action = Action::new(move |id: &String| {
+        let id = id.clone();
+        async move { continue_job_session(id).await }
+    });
+
     let cancel_install_action = Action::new(|_: &()| async move { cancel_agy_install().await });
     let open_login_action =
         Action::new(|_: &()| async move { create_session(Some("Login agy".into()), None).await });
     let navigate = use_navigate();
+    let nav_after_job_cont = navigate.clone();
 
     let install_status_res = Resource::new(
         move || (session_kind.get(), session_status.get()),
@@ -199,8 +218,41 @@ pub fn SessionDetailPage() -> impl IntoView {
     Effect::new(move |_| {
         if let Some(Ok(())) = close_action.value().get() {
             session_status.set("CLOSED".to_string());
+            session_reload_tick.update(|v| *v += 1);
         } else if let Some(Err(err)) = close_action.value().get() {
             ws_error.set(Some(err.to_string()));
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(result) = resume_action.value().get() {
+            match result {
+                Ok(resumed) => {
+                    confirm_resume.set(None);
+                    ws_error.set(None);
+                    session_status.set(resumed.status);
+                    session_reload_tick.update(|v| *v += 1);
+                    ws_reconnect_tick.update(|v| *v += 1);
+                }
+                Err(err) => {
+                    confirm_resume.set(None);
+                    ws_error.set(Some(err.to_string()));
+                }
+            }
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(result) = continue_job_action.value().get() {
+            match result {
+                Ok(created) => {
+                    ws_error.set(None);
+                    nav_after_job_cont(&format!("/sessions/{}", created.id), Default::default());
+                }
+                Err(err) => {
+                    ws_error.set(Some(err.to_string()));
+                }
+            }
         }
     });
 
@@ -215,6 +267,7 @@ pub fn SessionDetailPage() -> impl IntoView {
 
         Effect::new(move |_| {
             let sid = session_id();
+            let _reconnect = ws_reconnect_tick.get();
             if sid.is_empty() {
                 return;
             }
@@ -465,6 +518,11 @@ pub fn SessionDetailPage() -> impl IntoView {
                                 }
                                 if let Some(h) = term_handle.borrow().as_ref() {
                                     h.flush();
+                                    if kind == "INTERACTIVE"
+                                        && session_status.get_untracked() == "OPEN"
+                                    {
+                                        h.fit_and_report(true);
+                                    }
                                 }
                                 if res.need_resync {
                                     let cursor = replay_buf.borrow().last_seq();
@@ -732,9 +790,9 @@ pub fn SessionDetailPage() -> impl IntoView {
                                     let proj_badge = if is_install {
                                         view! { <KindBadge kind="INSTALL"/> }.into_any()
                                     } else {
-                                        match (sess.project_id, sess.project_dir_name) {
+                                        match (sess.project_id, sess.project_dir_name.as_deref()) {
                                             (Some(_), Some(dir)) => view! {
-                                                <span class="badge badge-project">{dir}</span>
+                                                <span class="badge badge-project">{dir.to_string()}</span>
                                             }.into_any(),
                                             _ => view! {
                                                 <span class="badge badge-muted">"project dihapus"</span>
@@ -744,9 +802,46 @@ pub fn SessionDetailPage() -> impl IntoView {
                                     let perm_badge = sess.full_permission_mode.then(|| view! {
                                         <PermissionWarningBadge/>
                                     });
+                                    let resume_badge = (sess.resume_count > 0).then(|| view! {
+                                        <span class="badge badge-kind tabular">
+                                            {format!("dilanjutkan {}x", sess.resume_count)}
+                                        </span>
+                                    });
+                                    let can_resume = sess.kind == "INTERACTIVE"
+                                        && matches!(session_status.get().as_str(), "CLOSED" | "DISCONNECTED")
+                                        && sess.project_id.is_some();
+                                    let can_continue_job = sess.kind == "JOB"
+                                        && sess.agy_conversation_id.is_some()
+                                        && sess.project_id.is_some();
+                                    let sess_for_resume = sess.clone();
+                                    let job_sid = sess.id.clone();
                                     view! {
                                         {proj_badge}
+                                        {resume_badge}
                                         {perm_badge}
+                                        {can_resume.then(move || {
+                                            let s = sess_for_resume.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-primary btn-sm"
+                                                    disabled=move || resume_action.pending().get()
+                                                    on:click=move |_| confirm_resume.set(Some(s.clone()))
+                                                >
+                                                    {move || if resume_action.pending().get() { "Melanjutkan..." } else { "Lanjutkan" }}
+                                                </button>
+                                            }
+                                        })}
+                                        {can_continue_job.then(move || view! {
+                                            <button
+                                                type="button"
+                                                class="btn btn-primary btn-sm"
+                                                disabled=move || continue_job_action.pending().get()
+                                                on:click=move |_| { continue_job_action.dispatch(job_sid.clone()); }
+                                            >
+                                                {move || if continue_job_action.pending().get() { "Membuat..." } else { "Lanjutkan di sesi baru" }}
+                                            </button>
+                                        })}
                                     }.into_any()
                                 }
                                 _ => ().into_any(),
@@ -962,6 +1057,66 @@ pub fn SessionDetailPage() -> impl IntoView {
                         </div>
                     </Show>
                 </div>
+
+                {move || confirm_resume.get().map(|sess| {
+                    let sid = sess.id.clone();
+                    let dir_label = sess
+                        .project_dir_name
+                        .clone()
+                        .unwrap_or_else(|| "project".to_string());
+                    let show_multi_warn = sess.project_interactive_session_count > 1
+                        && sess.resume_uses_continue_flag;
+                    view! {
+                        <div
+                            class="modal-backdrop"
+                            on:click=move |_| {
+                                if !resume_action.pending().get() {
+                                    confirm_resume.set(None);
+                                }
+                            }
+                        >
+                            <div
+                                class="modal-card"
+                                role="dialog"
+                                aria-modal="true"
+                                aria-label="Konfirmasi lanjutkan sesi"
+                                on:click=move |ev| ev.stop_propagation()
+                            >
+                                <h2 class="modal-title">"Lanjutkan Sesi?"</h2>
+                                <p class="modal-desc">
+                                    {format!(
+                                        "Proses baru agy akan dijalankan di folder {dir_label} untuk melanjutkan percakapan sebelumnya pada riwayat sesi '{}'.",
+                                        sess.name
+                                    )}
+                                </p>
+                                {show_multi_warn.then(|| view! {
+                                    <AlertBanner
+                                        message="Project ini memiliki lebih dari satu sesi interaktif — akan melanjutkan percakapan terakhir di project ini.".to_string()
+                                        variant="warning"
+                                    />
+                                })}
+                                <div class="modal-actions">
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        disabled=move || resume_action.pending().get()
+                                        on:click=move |_| confirm_resume.set(None)
+                                    >
+                                        "Batal"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary btn-sm"
+                                        disabled=move || resume_action.pending().get()
+                                        on:click=move |_| { resume_action.dispatch(sid.clone()); }
+                                    >
+                                        {move || if resume_action.pending().get() { "Melanjutkan..." } else { "Lanjutkan" }}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    }
+                })}
             </div>
         </AppLayout>
     }

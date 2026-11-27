@@ -94,6 +94,13 @@ pub async fn start_agy_install() -> Result<SessionDto, ServerFnError> {
         project_id: row.project_id,
         project_name: row.project_name,
         project_dir_name: row.project_dir_name,
+        agy_conversation_id: row.agy_conversation_id,
+        resume_count: row.resume_count.max(0) as u32,
+        last_resumed_at: row
+            .last_resumed_at
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string()),
+        project_interactive_session_count: row.project_interactive_session_count,
+        resume_uses_continue_flag: state.config.agy.resume_uses_continue_flag(),
         full_permission_mode: false,
         created_at: row.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
         closed_at: row

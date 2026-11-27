@@ -32,6 +32,7 @@ use crate::{
 };
 
 struct StreamMetaUpdate {
+    conversation_id: Option<String>,
     output_path: Option<String>,
     error_message: Option<String>,
     result_failed: bool,
@@ -298,12 +299,14 @@ impl JobWorker {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let parsed = parse_stream_json_line(&line);
-                    if parsed.output_path.is_some()
+                    if parsed.conversation_id.is_some()
+                        || parsed.output_path.is_some()
                         || parsed.error_message.is_some()
                         || parsed.result_failed
                     {
                         let _ = meta_tx
                             .send(StreamMetaUpdate {
+                                conversation_id: parsed.conversation_id,
                                 output_path: parsed.output_path,
                                 error_message: parsed.error_message,
                                 result_failed: parsed.result_failed,
@@ -324,6 +327,7 @@ impl JobWorker {
                     if !line.trim().is_empty() {
                         let _ = meta_tx
                             .send(StreamMetaUpdate {
+                                conversation_id: None,
                                 output_path: None,
                                 error_message: Some(line.clone()),
                                 result_failed: false,
@@ -382,10 +386,14 @@ impl JobWorker {
             let _ = t.await;
         }
 
+        let mut detected_conversation_id: Option<String> = None;
         let mut reported_output_path: Option<String> = None;
         let mut stream_result_error: Option<String> = None;
         let mut last_error: Option<String> = None;
         while let Ok(update) = meta_rx.try_recv() {
+            if detected_conversation_id.is_none() && update.conversation_id.is_some() {
+                detected_conversation_id = update.conversation_id;
+            }
             if update.output_path.is_some() {
                 reported_output_path = update.output_path;
             }
@@ -398,6 +406,10 @@ impl JobWorker {
             if update.error_message.is_some() {
                 last_error = update.error_message;
             }
+        }
+
+        if let Some(ref conv_id) = detected_conversation_id {
+            let _ = db::sessions::set_conversation_id(&self.db, &session.id, conv_id).await;
         }
 
         if timed_out {
