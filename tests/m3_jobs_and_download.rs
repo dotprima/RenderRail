@@ -27,7 +27,7 @@ use renderrail::{
     routes,
     state::AppState,
     worker::JobWorker,
-    workspace::ProjectWorkspace,
+    workspace::{ProjectWatcherHub, ProjectWorkspace},
 };
 
 static WORKER_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -111,6 +111,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
     let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), config.clone()));
     let workspace =
         Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root).expect("ws"));
+    let watchers = Arc::new(ProjectWatcherHub::new(config.workspace.clone()));
     let sessions = Arc::new(SessionManager::new(
         pool.clone(),
         config.clone(),
@@ -138,6 +139,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         auth,
         agy_health,
         workspace,
+        watchers,
         sessions,
         worker,
         installer,

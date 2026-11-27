@@ -59,6 +59,55 @@ pub struct ProjectDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntryDto {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_at: Option<String>,
+    /// "dir" | "image" | "video" | "code" | "markdown" | "pdf" | "docx" | "binary"
+    pub viewer_kind: String,
+    pub ext: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirListDto {
+    pub project_id: u64,
+    pub rel_dir: String,
+    pub entries: Vec<FileEntryDto>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextPreviewDto {
+    pub rel_path: String,
+    pub ext: String,
+    pub size_bytes: u64,
+    pub max_bytes: u64,
+    pub too_large: bool,
+    pub is_binary: bool,
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWatchEventDto {
+    /// "created" | "modified" | "removed" | "renamed"
+    pub kind: String,
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FileWatchServerMsg {
+    Ready { mode: String },
+    Event { event: FileWatchEventDto },
+    Resync,
+    Pong,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
     pub id: String,
     pub name: String,

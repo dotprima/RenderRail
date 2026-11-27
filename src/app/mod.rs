@@ -39,6 +39,10 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
                 <script src="/vendor/xterm/xterm.js"></script>
                 <script src="/vendor/xterm/addon-fit.js"></script>
                 <script src="/js/xterm_bridge.js"></script>
+                <script defer src="/vendor/codemirror/cm6-bundle.js"></script>
+                <script defer src="/vendor/marked/markdown-bundle.js"></script>
+                <script defer src="/vendor/mammoth/mammoth.browser.min.js"></script>
+                <script defer src="/js/viewer_bridge.js"></script>
                 <AutoReload options=options.clone()/>
                 <HydrationScripts options/>
                 <MetaTags/>

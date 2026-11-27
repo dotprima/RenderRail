@@ -27,7 +27,7 @@ use renderrail::{
     routes,
     state::AppState,
     worker::JobWorker,
-    workspace::ProjectWorkspace,
+    workspace::{ProjectWatcherHub, ProjectWorkspace},
 };
 
 fn dummy_cli_path() -> String {
@@ -99,6 +99,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         .to_string();
     let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), config.clone()));
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).expect("workspace init"));
+    let watchers = Arc::new(ProjectWatcherHub::new(config.workspace.clone()));
     let sessions = Arc::new(SessionManager::new(
         pool.clone(),
         config.clone(),
@@ -126,6 +127,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         auth,
         agy_health,
         workspace,
+        watchers,
         sessions,
         worker,
         installer,

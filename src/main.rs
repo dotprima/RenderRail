@@ -30,7 +30,7 @@ mod server {
         routes,
         state::AppState,
         worker::{cleanup, JobWorker},
-        workspace::ProjectWorkspace,
+        workspace::{ProjectWatcherHub, ProjectWorkspace},
     };
 
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -69,6 +69,7 @@ mod server {
 
         let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root)?);
         let _ = workspace.reconcile_on_startup().await?;
+        let watchers = Arc::new(ProjectWatcherHub::new(config.workspace.clone()));
 
         let sessions = Arc::new(SessionManager::new(
             pool.clone(),
@@ -109,6 +110,7 @@ mod server {
             auth,
             agy_health,
             workspace,
+            watchers,
             sessions: sessions.clone(),
             worker: worker.clone(),
             installer,
@@ -119,6 +121,11 @@ mod server {
         let app = Router::new()
             .route("/healthz", get(routes::health::healthz))
             .route("/ws/sessions/{id}", get(routes::ws::session_ws))
+            .route("/ws/projects/{id}/files", get(routes::ws_files::project_files_ws))
+            .route(
+                "/api/projects/{id}/files/{*path}",
+                get(routes::files::serve_project_file),
+            )
             .route(
                 "/api/jobs/{id}/download",
                 get(routes::download::download_job_output),

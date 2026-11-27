@@ -1,0 +1,42 @@
+Third-Party Licenses (Local Bundled Frontend Assets & Design Inspiration)
+=========================================================================
+
+All frontend JavaScript libraries below are bundled locally under `public/vendor/`
+without any external CDN dependency.
+
+1. xterm.js & Fit Addon (`public/vendor/xterm/`)
+   - @xterm/xterm — MIT License (full text in `public/vendor/xterm/LICENSE-XTERM`)
+   - @xterm/addon-fit — MIT License
+
+2. CodeMirror 6 (`public/vendor/codemirror/cm6-bundle.js`)
+   - @codemirror/state@6.7.6 — MIT License
+   - @codemirror/view@6.44.2 — MIT License
+   - @codemirror/language@6.13.1 — MIT License
+   - @codemirror/theme-one-dark@6.1.3 — MIT License
+   - @codemirror/lang-rust@6.0.2 — MIT License
+   - @codemirror/lang-python@6.2.1 — MIT License
+   - @codemirror/lang-javascript@6.2.5 — MIT License
+   - @codemirror/lang-json@6.0.2 — MIT License
+   - @codemirror/lang-markdown@6.5.2 — MIT License
+   - @codemirror/lang-html@6.4.12 — MIT License
+   - @codemirror/lang-css@6.3.1 — MIT License
+   - @codemirror/lang-sql@6.10.0 — MIT License
+   - @codemirror/lang-yaml@6.1.3 — MIT License
+   - @codemirror/legacy-modes@6.5.5 — MIT License
+   - @lezer/highlight — MIT License
+
+3. Markdown & HTML Sanitization (`public/vendor/marked/markdown-bundle.js`)
+   - marked@18.3.0 — MIT License
+   - dompurify@3.5.0 — Dual licensed under MPL-2.0 OR Apache-2.0
+
+4. PDF.js (`public/vendor/pdfjs/`)
+   - pdfjs-dist@6.5.438 — Apache License 2.0
+
+5. Mammoth.js (`public/vendor/mammoth/mammoth.browser.min.js`)
+   - mammoth@1.13.0 — BSD-2-Clause License
+
+6. Terminal Streaming / Replay Architectural Inspiration
+   - Concepts for monotonic sequence replay, live event buffering during replay,
+     requestAnimationFrame terminal write batching, and debounced resize handling
+     were inspired by `decolua/9remote` (Copyright 2026 decolua, Apache License 2.0),
+     re-implemented from scratch in Rust/JS for RenderRail.

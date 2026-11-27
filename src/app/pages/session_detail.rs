@@ -10,6 +10,7 @@ use crate::{
             badges::{KindBadge, PermissionWarningBadge, StatusBadge},
             icons::IconArrowLeft,
             states::AlertBanner,
+            workspace_files::WorkspaceFilesPanel,
         },
         layout::{AppLayout, HeaderConnBadge, HeaderConnTone, ShellConnectionContext},
     },
@@ -82,6 +83,18 @@ mod xterm_ffi {
 
         #[wasm_bindgen(method)]
         pub fn dispose(this: &TermHandle);
+
+        pub type SplitterHandle;
+
+        #[wasm_bindgen(js_namespace = ["window", "RenderRailViewer"], js_name = attachVerticalSplitter)]
+        pub fn attach_vertical_splitter(
+            handle_el: &HtmlElement,
+            top_el: &HtmlElement,
+            container_el: &HtmlElement,
+        ) -> SplitterHandle;
+
+        #[wasm_bindgen(method)]
+        pub fn dispose(this: &SplitterHandle);
     }
 }
 
@@ -93,18 +106,27 @@ pub fn SessionDetailPage() -> impl IntoView {
 
     let session_status = RwSignal::new(String::from("OPEN"));
     let session_kind = RwSignal::new(String::from("INTERACTIVE"));
+    let session_project_id = RwSignal::new(Option::<u64>::None);
+    let files_collapsed = RwSignal::new(false);
+    let mobile_tab = RwSignal::new("terminal");
     let conn_state = RwSignal::new(ConnState::Connecting);
     let ws_error = RwSignal::new(Option::<String>::None);
     // Hanya dipakai untuk sesi JOB (log teks/event terstruktur, bukan xterm).
     let job_logs = RwSignal::new(Vec::<SessionMessageDto>::new());
 
     let xterm_host_ref = NodeRef::<leptos::html::Div>::new();
+    let workspace_split_ref = NodeRef::<leptos::html::Div>::new();
+    let terminal_pane_ref = NodeRef::<leptos::html::Div>::new();
+    let splitter_handle_ref = NodeRef::<leptos::html::Div>::new();
 
     #[cfg(feature = "hydrate")]
     let send_fn: RwSignal<Option<std::rc::Rc<dyn Fn(String)>>, LocalStorage> =
         RwSignal::new_local(None);
     #[cfg(feature = "hydrate")]
     let focus_fn: RwSignal<Option<std::rc::Rc<dyn Fn()>>, LocalStorage> =
+        RwSignal::new_local(None);
+    #[cfg(feature = "hydrate")]
+    let refit_fn: RwSignal<Option<std::rc::Rc<dyn Fn()>>, LocalStorage> =
         RwSignal::new_local(None);
 
     // Sinkronkan status koneksi WS sesi ke header AppShell.
@@ -135,6 +157,7 @@ pub fn SessionDetailPage() -> impl IntoView {
         if let Some(Ok(sess)) = session_res.get() {
             session_status.set(sess.status);
             session_kind.set(sess.kind);
+            session_project_id.set(sess.project_id);
         }
     });
 
@@ -290,6 +313,15 @@ pub fn SessionDetailPage() -> impl IntoView {
                 focus_fn.set(Some(Rc::new(move || {
                     if let Some(h) = term_handle.borrow().as_ref() {
                         h.focus();
+                    }
+                })));
+            }
+
+            {
+                let term_handle = term_handle.clone();
+                refit_fn.set(Some(Rc::new(move || {
+                    if let Some(h) = term_handle.borrow().as_ref() {
+                        h.fit_and_report(true);
                     }
                 })));
             }
@@ -583,6 +615,61 @@ pub fn SessionDetailPage() -> impl IntoView {
         });
     }
 
+    #[cfg(feature = "hydrate")]
+    {
+        use std::{cell::RefCell, rc::Rc};
+        use wasm_bindgen::JsCast;
+
+        // Pasang drag-handle splitter vertikal desktop saat panel Files aktif dan tidak dilipat.
+        Effect::new(move |_| {
+            let show_files =
+                session_project_id.get().is_some() && session_kind.get() != "INSTALL";
+            let collapsed = files_collapsed.get();
+            if !show_files || collapsed {
+                if let Some(top_el) = terminal_pane_ref.get() {
+                    let html_top: &web_sys::HtmlElement = top_el.unchecked_ref();
+                    let _ = html_top.style().remove_property("flex");
+                }
+                if let Some(refit) = refit_fn.get_untracked() {
+                    refit();
+                }
+                return;
+            }
+            let (Some(handle), Some(top), Some(container)) = (
+                splitter_handle_ref.get(),
+                terminal_pane_ref.get(),
+                workspace_split_ref.get(),
+            ) else {
+                return;
+            };
+            let s_handle = xterm_ffi::attach_vertical_splitter(
+                handle.unchecked_ref(),
+                top.unchecked_ref(),
+                container.unchecked_ref(),
+            );
+            let slot = StoredValue::new_local(Rc::new(RefCell::new(Some(s_handle))));
+            if let Some(refit) = refit_fn.get_untracked() {
+                refit();
+            }
+            on_cleanup(move || {
+                slot.with_value(|c| {
+                    if let Some(h) = c.borrow_mut().take() {
+                        h.dispose();
+                    }
+                });
+            });
+        });
+
+        // Refit xterm saat berpindah kembali ke tab Terminal di mobile.
+        Effect::new(move |_| {
+            if mobile_tab.get() == "terminal" {
+                if let Some(refit) = refit_fn.get_untracked() {
+                    refit();
+                }
+            }
+        });
+    }
+
     let send_key = move |seq: &'static str| {
         move |_| {
             #[cfg(feature = "hydrate")]
@@ -608,11 +695,17 @@ pub fn SessionDetailPage() -> impl IntoView {
 
     let uses_xterm = move || matches!(session_kind.get().as_str(), "INTERACTIVE" | "INSTALL");
     let is_interactive = move || session_kind.get() == "INTERACTIVE";
+    let has_project_files =
+        move || session_project_id.get().is_some() && session_kind.get() != "INSTALL";
     let can_send = move || {
         session_status.get() == "OPEN"
             && session_kind.get() == "INTERACTIVE"
             && conn_state.get() == ConnState::Connected
     };
+
+    let on_open_viewer = Callback::new(move |_: ()| {
+        mobile_tab.set("viewer");
+    });
 
     view! {
         <AppLayout page_title="Detail Sesi" full_bleed=true>
@@ -660,6 +753,15 @@ pub fn SessionDetailPage() -> impl IntoView {
                             }}
                         </Suspense>
                         <StatusBadge status=Signal::derive(move || session_status.get())/>
+                        <Show when=has_project_files>
+                            <button
+                                type="button"
+                                class="btn btn-sm desktop-only-btn"
+                                on:click=move |_| files_collapsed.update(|v| *v = !*v)
+                            >
+                                {move || if files_collapsed.get() { "Tampilkan Files" } else { "Sembunyikan Files" }}
+                            </button>
+                        </Show>
                         <Show when=move || session_status.get() == "OPEN" && session_kind.get() == "INSTALL">
                             <button
                                 type="button"
@@ -687,108 +789,179 @@ pub fn SessionDetailPage() -> impl IntoView {
                     <AlertBanner message=err variant="error"/>
                 })}
 
-                <div class="terminal-wrap card">
-                    <div
-                        class=move || if uses_xterm() { "xterm-host" } else { "xterm-host hidden" }
-                        node_ref=xterm_host_ref
-                    ></div>
+                <Show when=has_project_files>
+                    <div class="mobile-seg-tabs" role="tablist" aria-label="Panel sesi">
+                        <button
+                            type="button"
+                            role="tab"
+                            class=move || if mobile_tab.get() == "terminal" { "seg-tab seg-tab-active" } else { "seg-tab" }
+                            on:click=move |_| mobile_tab.set("terminal")
+                        >
+                            {move || if is_interactive() { "Terminal" } else { "Log" }}
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            class=move || if mobile_tab.get() == "files" { "seg-tab seg-tab-active" } else { "seg-tab" }
+                            on:click=move |_| mobile_tab.set("files")
+                        >"Files"</button>
+                        <button
+                            type="button"
+                            role="tab"
+                            class=move || if mobile_tab.get() == "viewer" { "seg-tab seg-tab-active" } else { "seg-tab" }
+                            on:click=move |_| mobile_tab.set("viewer")
+                        >"Viewer"</button>
+                    </div>
+                </Show>
 
-                    <Show when=move || !uses_xterm()>
-                        <div class="terminal-view">
-                            <Show
-                                when=move || job_logs.with(|m| !m.is_empty())
-                                fallback=|| view! { <div class="terminal-empty">"Menunggu log job..."</div> }
-                            >
-                                <For
-                                    each=move || job_logs.get()
-                                    key=|m| m.seq
-                                    children=|msg| {
-                                        let text = msg.content.unwrap_or_default();
-                                        view! {
-                                            <div class="msg-row">
-                                                <pre class="msg-content">{text}</pre>
-                                            </div>
-                                        }
-                                    }
-                                />
+                <div class="workspace-split" node_ref=workspace_split_ref>
+                    <div
+                        class=move || {
+                            if has_project_files() && mobile_tab.get() != "terminal" {
+                                "terminal-pane mobile-pane-hidden"
+                            } else {
+                                "terminal-pane"
+                            }
+                        }
+                        node_ref=terminal_pane_ref
+                    >
+                        <div class="terminal-wrap card">
+                            <div
+                                class=move || if uses_xterm() { "xterm-host" } else { "xterm-host hidden" }
+                                node_ref=xterm_host_ref
+                            ></div>
+
+                            <Show when=move || !uses_xterm()>
+                                <div class="terminal-view">
+                                    <Show
+                                        when=move || job_logs.with(|m| !m.is_empty())
+                                        fallback=|| view! { <div class="terminal-empty">"Menunggu log job..."</div> }
+                                    >
+                                        <For
+                                            each=move || job_logs.get()
+                                            key=|m| m.seq
+                                            children=|msg| {
+                                                let text = msg.content.unwrap_or_default();
+                                                view! {
+                                                    <div class="msg-row">
+                                                        <pre class="msg-content">{text}</pre>
+                                                    </div>
+                                                }
+                                            }
+                                        />
+                                    </Show>
+                                </div>
                             </Show>
+                        </div>
+
+                        <Show
+                            when=move || is_interactive() && session_status.get() == "OPEN"
+                            fallback=move || view! {
+                                <Show
+                                    when=move || session_kind.get() == "INSTALL" && session_status.get() != "OPEN"
+                                    fallback=move || view! {
+                                        <div class="card muted readonly-bar">
+                                            {move || if session_kind.get() == "INSTALL" {
+                                                "Instalasi agy sedang berlangsung (output live read-only)..."
+                                            } else if !is_interactive() {
+                                                "Sesi ini bersifat read-only."
+                                            } else {
+                                                "Sesi sudah ditutup. Riwayat layar tetap tersimpan dan bisa dibaca kapan saja."
+                                            }}
+                                        </div>
+                                    }
+                                >
+                                    <Suspense fallback=|| view! { <div class="card muted readonly-bar">"Memeriksa hasil instalasi..."</div> }>
+                                        {move || match install_status_res.get().flatten() {
+                                            Some(st) => {
+                                                let msg = st
+                                                    .last_install_result
+                                                    .as_ref()
+                                                    .map(|r| r.message.clone())
+                                                    .unwrap_or_else(|| {
+                                                        if st.installed {
+                                                            "agy terdeteksi siap dipakai.".into()
+                                                        } else {
+                                                            "Instalasi selesai. Periksa status agy di Settings.".into()
+                                                        }
+                                                    });
+                                                let ok = st.installed;
+                                                view! {
+                                                    <div class="card install-result-bar">
+                                                        <span>{msg}</span>
+                                                        <div class="session-card-actions">
+                                                            <A href="/settings" attr:class="btn btn-sm">"Buka Settings"</A>
+                                                            {ok.then(move || view! {
+                                                                <button
+                                                                    type="button"
+                                                                    class="btn btn-primary btn-sm"
+                                                                    disabled=move || open_login_action.pending().get()
+                                                                    on:click=move |_| { open_login_action.dispatch(()); }
+                                                                >
+                                                                    "Buka sesi untuk login"
+                                                                </button>
+                                                            })}
+                                                        </div>
+                                                    </div>
+                                                }.into_any()
+                                            }
+                                            None => view! {
+                                                <div class="card muted readonly-bar">"Sesi instalasi telah selesai."</div>
+                                            }.into_any(),
+                                        }}
+                                    </Suspense>
+                                </Show>
+                            }
+                        >
+                            <div class="key-toolbar card" role="toolbar" aria-label="Tombol bantu terminal">
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=focus_terminal>"Keyboard"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b")>"Esc"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\t")>"Tab"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x03")>"Ctrl+C"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x04")>"Ctrl+D"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x0c")>"Ctrl+L"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[A")>"↑"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[B")>"↓"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[D")>"←"</button>
+                                <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[C")>"→"</button>
+                                <button type="button" class="key-btn key-btn-accent" disabled=move || !can_send() on:click=send_key("\r")>"Enter"</button>
+                            </div>
+                        </Show>
+                    </div>
+
+                    <Show when=move || has_project_files() && !files_collapsed.get()>
+                        <div
+                            class="workspace-splitter"
+                            role="separator"
+                            aria-orientation="horizontal"
+                            aria-label="Ubah ukuran panel terminal dan file"
+                            node_ref=splitter_handle_ref
+                        >
+                            <span class="splitter-grip"></span>
+                        </div>
+                    </Show>
+
+                    <Show when=has_project_files>
+                        <div
+                            class=move || {
+                                let mut cls = String::from("files-pane card");
+                                if files_collapsed.get() {
+                                    cls.push_str(" files-pane-collapsed");
+                                }
+                                if mobile_tab.get() == "terminal" {
+                                    cls.push_str(" mobile-pane-hidden");
+                                }
+                                cls
+                            }
+                        >
+                            <WorkspaceFilesPanel
+                                project_id=Signal::derive(move || session_project_id.get().unwrap_or(0))
+                                mobile_view=Signal::derive(move || mobile_tab.get())
+                                on_open_viewer=on_open_viewer
+                            />
                         </div>
                     </Show>
                 </div>
-
-                <Show
-                    when=move || is_interactive() && session_status.get() == "OPEN"
-                    fallback=move || view! {
-                        <Show
-                            when=move || session_kind.get() == "INSTALL" && session_status.get() != "OPEN"
-                            fallback=move || view! {
-                                <div class="card muted readonly-bar">
-                                    {move || if session_kind.get() == "INSTALL" {
-                                        "Instalasi agy sedang berlangsung (output live read-only)..."
-                                    } else if !is_interactive() {
-                                        "Sesi ini bersifat read-only."
-                                    } else {
-                                        "Sesi sudah ditutup. Riwayat layar tetap tersimpan dan bisa dibaca kapan saja."
-                                    }}
-                                </div>
-                            }
-                        >
-                            <Suspense fallback=|| view! { <div class="card muted readonly-bar">"Memeriksa hasil instalasi..."</div> }>
-                                {move || match install_status_res.get().flatten() {
-                                    Some(st) => {
-                                        let msg = st
-                                            .last_install_result
-                                            .as_ref()
-                                            .map(|r| r.message.clone())
-                                            .unwrap_or_else(|| {
-                                                if st.installed {
-                                                    "agy terdeteksi siap dipakai.".into()
-                                                } else {
-                                                    "Instalasi selesai. Periksa status agy di Settings.".into()
-                                                }
-                                            });
-                                        let ok = st.installed;
-                                        view! {
-                                            <div class="card install-result-bar">
-                                                <span>{msg}</span>
-                                                <div class="session-card-actions">
-                                                    <A href="/settings" attr:class="btn btn-sm">"Buka Settings"</A>
-                                                    {ok.then(move || view! {
-                                                        <button
-                                                            type="button"
-                                                            class="btn btn-primary btn-sm"
-                                                            disabled=move || open_login_action.pending().get()
-                                                            on:click=move |_| { open_login_action.dispatch(()); }
-                                                        >
-                                                            "Buka sesi untuk login"
-                                                        </button>
-                                                    })}
-                                                </div>
-                                            </div>
-                                        }.into_any()
-                                    }
-                                    None => view! {
-                                        <div class="card muted readonly-bar">"Sesi instalasi telah selesai."</div>
-                                    }.into_any(),
-                                }}
-                            </Suspense>
-                        </Show>
-                    }
-                >
-                    <div class="key-toolbar card" role="toolbar" aria-label="Tombol bantu terminal">
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=focus_terminal>"Keyboard"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b")>"Esc"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\t")>"Tab"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x03")>"Ctrl+C"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x04")>"Ctrl+D"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x0c")>"Ctrl+L"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[A")>"↑"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[B")>"↓"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[D")>"←"</button>
-                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[C")>"→"</button>
-                        <button type="button" class="key-btn key-btn-accent" disabled=move || !can_send() on:click=send_key("\r")>"Enter"</button>
-                    </div>
-                </Show>
             </div>
         </AppLayout>
     }
