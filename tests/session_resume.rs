@@ -42,7 +42,7 @@ fn dummy_cli_path() -> String {
 
 async fn setup_resume_state(max_active_sessions: usize, resume_args: Vec<String>) -> AppState {
     let hash = password::hash_password("test-pass").expect("hash ok");
-    let ws_root = common::temp_workspace_dir("rr_v2_resume_ws");
+    let ws_root = common::temp_workspace_dir("rr_resume_ws");
     let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
         server: ServerConfig {

@@ -89,7 +89,7 @@ impl SessionManager {
             }
         }
 
-        // Alur wajib v2: alokasi project baru (DB -> folder project-N) atau pakai project yang sudah ada.
+        // Alokasi project baru (DB -> folder project-N) atau pakai project yang sudah ada.
         let (project, project_dir) = match existing_project_id {
             Some(pid) => self.workspace.resolve_project_by_id(pid).await?,
             None => self.workspace.allocate_new_project(trimmed_name.as_deref()).await?,

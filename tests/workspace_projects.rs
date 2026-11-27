@@ -20,7 +20,7 @@ use renderrail::{
     workspace::ProjectWorkspace,
 };
 
-static V2_M2_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static WORKSPACE_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn dummy_cli_path() -> String {
     let target_dir = std::env::var("CARGO_TARGET_DIR")
@@ -40,7 +40,7 @@ fn dummy_cli_path() -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn build_v2_config(ws_root: PathBuf) -> AppConfig {
+fn build_workspace_config(ws_root: PathBuf) -> AppConfig {
     let mut agy = AgyConfig::default();
     agy.binary = dummy_cli_path();
     agy.use_tmux = false;
@@ -64,7 +64,7 @@ fn build_v2_config(ws_root: PathBuf) -> AppConfig {
             default_max_attempts: 1,
             retry_backoff_secs: 0,
             job_timeout_secs: 30,
-            output_dir: std::env::temp_dir().join("rr_v2_unused_legacy_out"),
+            output_dir: std::env::temp_dir().join("rr_ws_unused_legacy_out"),
             completion_mode: CompletionMode::ExitCode,
             verify_output_file: false,
             output_file_stable_ms: 80,
@@ -153,9 +153,9 @@ fn default_config_and_example_include_dangerously_skip_permissions() {
 
 #[tokio::test]
 async fn interactive_session_allocates_project_sets_cwd_and_passes_default_args() {
-    let _guard = V2_M2_MUTEX.lock().await;
-    let ws_root = std::env::temp_dir().join(format!("rr_v2m2_int_{}", Uuid::new_v4().simple()));
-    let cfg = Arc::new(build_v2_config(ws_root.clone()));
+    let _guard = WORKSPACE_TEST_MUTEX.lock().await;
+    let ws_root = std::env::temp_dir().join(format!("rr_ws_int_{}", Uuid::new_v4().simple()));
+    let cfg = Arc::new(build_workspace_config(ws_root.clone()));
     let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
     let sessions = Arc::new(SessionManager::new(
@@ -238,9 +238,9 @@ async fn interactive_session_allocates_project_sets_cwd_and_passes_default_args(
 
 #[tokio::test]
 async fn headless_job_runs_in_project_cwd_and_enforces_strict_result_detector() {
-    let _guard = V2_M2_MUTEX.lock().await;
-    let ws_root = std::env::temp_dir().join(format!("rr_v2m2_job_{}", Uuid::new_v4().simple()));
-    let cfg = Arc::new(build_v2_config(ws_root.clone()));
+    let _guard = WORKSPACE_TEST_MUTEX.lock().await;
+    let ws_root = std::env::temp_dir().join(format!("rr_ws_job_{}", Uuid::new_v4().simple()));
+    let cfg = Arc::new(build_workspace_config(ws_root.clone()));
     let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
     let agy_health = Arc::new(AgyHealthMonitor::new(pool.clone(), cfg.clone()));
@@ -365,9 +365,9 @@ async fn headless_job_runs_in_project_cwd_and_enforces_strict_result_detector() 
 
 #[tokio::test]
 async fn parallel_project_allocation_skips_collision_and_reconciles_without_deleting() {
-    let _guard = V2_M2_MUTEX.lock().await;
-    let ws_root = std::env::temp_dir().join(format!("rr_v2m2_par_{}", Uuid::new_v4().simple()));
-    let _cfg = build_v2_config(ws_root.clone());
+    let _guard = WORKSPACE_TEST_MUTEX.lock().await;
+    let ws_root = std::env::temp_dir().join(format!("rr_ws_par_{}", Uuid::new_v4().simple()));
+    let _cfg = build_workspace_config(ws_root.clone());
     let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
 
@@ -437,9 +437,9 @@ async fn parallel_project_allocation_skips_collision_and_reconciles_without_dele
 
 #[tokio::test]
 async fn project_rename_safe_delete_and_case_sensitive_drive_collation() {
-    let _guard = V2_M2_MUTEX.lock().await;
-    let ws_root = std::env::temp_dir().join(format!("rr_v2m2_del_{}", Uuid::new_v4().simple()));
-    let _cfg = build_v2_config(ws_root.clone());
+    let _guard = WORKSPACE_TEST_MUTEX.lock().await;
+    let ws_root = std::env::temp_dir().join(format!("rr_ws_del_{}", Uuid::new_v4().simple()));
+    let _cfg = build_workspace_config(ws_root.clone());
     let pool = common::connect_test_db().await;
     let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).unwrap());
 

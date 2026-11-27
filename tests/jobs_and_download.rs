@@ -50,7 +50,7 @@ fn dummy_cli_path() -> String {
     path.to_string_lossy().into_owned()
 }
 
-async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppState, String) {
+async fn setup_jobs_state(output_dir: PathBuf, verify_output_file: bool) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
     let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
@@ -167,11 +167,11 @@ async fn cleanup_job_and_session(pool: &sqlx::MySqlPool, job_id: &str) {
 #[tokio::test]
 async fn worker_executes_job_streams_logs_and_verifies_output_file() {
     let _guard = WORKER_TEST_MUTEX.lock().await;
-    let tmp_dir = std::env::temp_dir().join(format!("rr_m3_ok_{}", Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("rr_jobs_ok_{}", Uuid::new_v4()));
     let out_dir = tmp_dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
 
-    let (state, _) = setup_m3_state(out_dir.clone(), true).await;
+    let (state, _) = setup_jobs_state(out_dir.clone(), true).await;
     state.worker.start();
 
     let target_file = out_dir.join("render_result.mp4");
@@ -227,11 +227,11 @@ async fn worker_executes_job_streams_logs_and_verifies_output_file() {
 #[tokio::test]
 async fn worker_retries_transient_failure_and_handles_permanent_failure() {
     let _guard = WORKER_TEST_MUTEX.lock().await;
-    let tmp_dir = std::env::temp_dir().join(format!("rr_m3_retry_{}", Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("rr_jobs_retry_{}", Uuid::new_v4()));
     let out_dir = tmp_dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
 
-    let (state, _) = setup_m3_state(out_dir.clone(), false).await;
+    let (state, _) = setup_jobs_state(out_dir.clone(), false).await;
     state.worker.start();
 
     let marker = tmp_dir.join("fail_once.marker");
@@ -296,11 +296,11 @@ async fn worker_retries_transient_failure_and_handles_permanent_failure() {
 #[tokio::test]
 async fn cancel_running_job_terminates_process() {
     let _guard = WORKER_TEST_MUTEX.lock().await;
-    let tmp_dir = std::env::temp_dir().join(format!("rr_m3_cancel_{}", Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("rr_jobs_cancel_{}", Uuid::new_v4()));
     let out_dir = tmp_dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
 
-    let (state, _) = setup_m3_state(out_dir, false).await;
+    let (state, _) = setup_jobs_state(out_dir, false).await;
     state.worker.start();
 
     let job = db::jobs::create(&state.db, "SLEEP_JOB:15000", 1, None, false)
@@ -343,7 +343,7 @@ async fn cancel_running_job_terminates_process() {
 
 #[tokio::test]
 async fn download_endpoint_supports_range_and_blocks_path_traversal() {
-    let tmp_dir = std::env::temp_dir().join(format!("rr_m3_dl_{}", Uuid::new_v4()));
+    let tmp_dir = std::env::temp_dir().join(format!("rr_jobs_dl_{}", Uuid::new_v4()));
     let out_dir = tmp_dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
 
@@ -354,7 +354,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
     let outside_file = tmp_dir.join("outside.mp4");
     fs::write(&outside_file, b"secret-outside").unwrap();
 
-    let (state, cookie) = setup_m3_state(out_dir.clone(), false).await;
+    let (state, cookie) = setup_jobs_state(out_dir.clone(), false).await;
 
     let ok_job_id = Uuid::new_v4().to_string();
     sqlx::query(

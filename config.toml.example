@@ -44,7 +44,7 @@ close_timeout_secs = 5
 # Cek login agy non-interaktif saat startup (set true hanya untuk dev/test tanpa login agy)
 skip_auth_check = false
 auth_check_args = ["models"]
-auth_check_timeout_secs = 10
+auth_check_timeout_secs = 30
 
 [agy.install]
 # Perintah instalasi 1-klik (dipilih otomatis sesuai OS server; TIDAK PERNAH dari input user)
@@ -63,7 +63,7 @@ default_max_attempts = 3
 retry_backoff_secs = 5
 # Batas waktu maksimum satu job (detik). 0 = tanpa batas.
 job_timeout_secs = 1800
-# Fallback hanya untuk job historis lama tanpa project_id; job v2 memakai folder project-N.
+# Fallback hanya untuk job historis lama tanpa project_id; job baru memakai folder project-N.
 output_dir = "./output"
 # Default untuk job: "exit_code". Opsi "prompt_marker" hanya untuk sesi interaktif.
 completion_mode = "exit_code"

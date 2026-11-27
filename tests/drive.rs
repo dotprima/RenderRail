@@ -52,7 +52,7 @@ fn dummy_cli_path() -> String {
 
 async fn setup_drive_state(with_rename_hook: bool) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
-    let ws_root = common::temp_workspace_dir("rr_v2m5_ws");
+    let ws_root = common::temp_workspace_dir("rr_drive_ws");
     let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
         server: ServerConfig {
@@ -162,7 +162,7 @@ async fn drive_pin_validation_idempotency_missing_recovery_and_download() {
     let (state, cookie) = setup_drive_state(false).await;
     let (project, proj_dir) = state
         .workspace
-        .allocate_new_project(Some("v2m5-drive-pin"))
+        .allocate_new_project(Some("drive-pin"))
         .await
         .expect("allocate");
     let pid = project.id;
@@ -249,7 +249,7 @@ async fn drive_rename_updates_folder_prefix_dedupes_unique_and_hooks_watcher() {
     let (state, _) = setup_drive_state(true).await;
     let (project, proj_dir) = state
         .workspace
-        .allocate_new_project(Some("v2m5-drive-rename"))
+        .allocate_new_project(Some("drive-rename"))
         .await
         .expect("allocate");
     let pid = project.id;
@@ -324,7 +324,7 @@ async fn worker_auto_pin_output_pins_inside_project_and_ignores_outside() {
     let (state, _) = setup_drive_state(false).await;
     let (project, proj_dir) = state
         .workspace
-        .allocate_new_project(Some("v2m5-autopin"))
+        .allocate_new_project(Some("drive-autopin"))
         .await
         .expect("allocate");
     let pid = project.id;

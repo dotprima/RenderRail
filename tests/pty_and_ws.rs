@@ -50,7 +50,7 @@ fn dummy_cli_path() -> String {
 
 async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
-    let ws_root = common::temp_workspace_dir("rr_m2_ws");
+    let ws_root = common::temp_workspace_dir("rr_pty_ws");
     let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
         server: ServerConfig {
@@ -211,7 +211,7 @@ async fn pty_persists_raw_bytes_without_ws_clients_and_monotonic_seq() {
     let (state, _) = setup_test_state(64).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-no-ws-test".into()), None)
+        .create_interactive_session(Some("pty-no-ws-test".into()), None)
         .await
         .expect("create session");
 
@@ -303,7 +303,7 @@ async fn history_pruning_caps_stored_bytes_and_preserves_monotonic_seq() {
 
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-prune-test".into()), None)
+        .create_interactive_session(Some("pty-prune-test".into()), None)
         .await
         .expect("create session");
     let live = state.sessions.get_live(&session.id).expect("live");
@@ -351,7 +351,7 @@ async fn ws_rejects_unauthenticated_and_disallowed_origin() {
     let (state, cookie) = setup_test_state(64).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-ws-sec-test".into()), None)
+        .create_interactive_session(Some("pty-ws-sec-test".into()), None)
         .await
         .expect("create session");
     let base_ws = spawn_ws_server(state.clone()).await;
@@ -395,7 +395,7 @@ async fn ws_resize_disconnect_and_reconnect_replay_without_duplicates() {
     let (state, cookie) = setup_test_state(64).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-ws-reconnect-test".into()), None)
+        .create_interactive_session(Some("pty-ws-reconnect-test".into()), None)
         .await
         .expect("create session");
     let base_ws = spawn_ws_server(state.clone()).await;
@@ -527,7 +527,7 @@ async fn ws_lag_triggers_resync_without_killing_session() {
     let (state, cookie) = setup_test_state(32).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-ws-lag-test".into()), None)
+        .create_interactive_session(Some("pty-ws-lag-test".into()), None)
         .await
         .expect("create session");
     let base_ws = spawn_ws_server(state.clone()).await;

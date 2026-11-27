@@ -18,7 +18,7 @@ use renderrail::{
     workspace::ProjectWorkspace,
 };
 
-static V2_M3_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static INSTALLER_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn build_installer_config(
     ws_root: PathBuf,
@@ -71,7 +71,7 @@ fn build_installer_config(
             default_max_attempts: 1,
             retry_backoff_secs: 0,
             job_timeout_secs: 30,
-            output_dir: std::env::temp_dir().join("rr_v2m3_unused_out"),
+            output_dir: std::env::temp_dir().join("rr_installer_unused_out"),
             completion_mode: CompletionMode::ExitCode,
             verify_output_file: false,
             output_file_stable_ms: 80,
@@ -98,8 +98,8 @@ fn build_installer_config(
 
 #[tokio::test]
 async fn fake_installer_detects_persists_override_and_unblocks_worker_without_restart() {
-    let _guard = V2_M3_MUTEX.lock().await;
-    let tmp = common::temp_workspace_dir("rr_v2m3_ok");
+    let _guard = INSTALLER_TEST_MUTEX.lock().await;
+    let tmp = common::temp_workspace_dir("rr_installer_ok");
     let ws_root = tmp.join("projects");
     let install_bin_dir = tmp.join("fake_bin");
     fs::create_dir_all(&install_bin_dir).unwrap();
@@ -171,7 +171,7 @@ async fn fake_installer_detects_persists_override_and_unblocks_worker_without_re
     assert!(!before.auth_ready);
 
     // Masukkan 1 job ke antrean -> harus tertahan PENDING karena agy belum terpasang.
-    let (proj, _) = workspace.allocate_new_project(Some("M3 Wait")).await.unwrap();
+    let (proj, _) = workspace.allocate_new_project(Some("Installer Wait")).await.unwrap();
     let job = db::jobs::create(&pool, "hello fake agy", 1, Some(proj.id), false)
         .await
         .unwrap();
@@ -273,8 +273,8 @@ async fn fake_installer_detects_persists_override_and_unblocks_worker_without_re
 
 #[tokio::test]
 async fn install_lock_failure_exit_code_and_cancel_work_safely() {
-    let _guard = V2_M3_MUTEX.lock().await;
-    let tmp = common::temp_workspace_dir("rr_v2m3_fail");
+    let _guard = INSTALLER_TEST_MUTEX.lock().await;
+    let tmp = common::temp_workspace_dir("rr_installer_fail");
     let ws_root = tmp.join("projects");
     let bin_dir = tmp.join("empty_bin");
     fs::create_dir_all(&bin_dir).unwrap();

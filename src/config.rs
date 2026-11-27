@@ -211,7 +211,7 @@ impl Default for AgyConfig {
             close_timeout_secs: 5,
             skip_auth_check: false,
             auth_check_args: vec!["models".to_string()],
-            auth_check_timeout_secs: 10,
+            auth_check_timeout_secs: 30,
             install: AgyInstallConfig::default(),
         }
     }

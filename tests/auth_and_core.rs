@@ -12,7 +12,7 @@ async fn migrations_and_crud_smoke() {
         .await
         .expect("health_check should succeed");
 
-    let session = db::sessions::create(&pool, "m1-smoke-session", "INTERACTIVE", None, None)
+    let session = db::sessions::create(&pool, "smoke-session", "INTERACTIVE", None, None)
         .await
         .expect("create session should succeed");
     assert_eq!(session.status, "OPEN");
@@ -51,7 +51,7 @@ async fn migrations_and_crud_smoke() {
         .expect("max_seq should succeed");
     assert_eq!(max_seq, 2);
 
-    let job = db::jobs::create(&pool, "m1 smoke prompt", 3, None, false)
+    let job = db::jobs::create(&pool, "smoke prompt", 3, None, false)
         .await
         .expect("create job should succeed");
     assert_eq!(job.status, "PENDING");

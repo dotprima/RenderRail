@@ -5,7 +5,7 @@ use std::{
 };
 
 use sqlx::MySqlPool;
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::{config::AppConfig, installer, protocol::SystemStatusDto, pty::tmux};
 
@@ -119,43 +119,81 @@ impl AgyHealthMonitor {
         cmd.kill_on_drop(true);
 
         let result = match cmd.spawn() {
-            Ok(child) => match tokio::time::timeout(
-                Duration::from_secs(timeout_secs),
-                child.wait_with_output(),
-            )
-            .await
-            {
-                Ok(Ok(output)) if output.status.success() => {
-                    tracing::info!(binary = %binary, "Pengecekan login agy berhasil");
-                    AgyAuthStatus::Ready
+            Ok(mut child) => {
+                // Baca stdout/stderr di task terpisah dan tunggu `child.wait()` (bukan `wait_with_output`)
+                // agar tidak hang di Windows bila proses anak/daemon `agy` mewarisi handle pipe.
+                let stdout_task = child.stdout.take().map(|mut out| {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let _ = out.read_to_end(&mut buf).await;
+                        buf
+                    })
+                });
+                let stderr_task = child.stderr.take().map(|mut err| {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let _ = err.read_to_end(&mut buf).await;
+                        buf
+                    })
+                });
+
+                let wait_res =
+                    tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+
+                match wait_res {
+                    Ok(Ok(status)) if status.success() => {
+                        if let Some(t) = stdout_task {
+                            t.abort();
+                        }
+                        if let Some(t) = stderr_task {
+                            t.abort();
+                        }
+                        tracing::info!(binary = %binary, "Pengecekan login agy berhasil");
+                        AgyAuthStatus::Ready
+                    }
+                    Ok(Ok(status)) => {
+                        let stderr_bytes = collect_pipe_briefly(stderr_task).await;
+                        let stdout_bytes = collect_pipe_briefly(stdout_task).await;
+                        let stderr = String::from_utf8_lossy(&stderr_bytes);
+                        let stdout = String::from_utf8_lossy(&stdout_bytes);
+                        let detail = first_meaningful_line(&stderr)
+                            .or_else(|| first_meaningful_line(&stdout))
+                            .unwrap_or_else(|| format!("exit code {:?}", status.code()));
+                        let msg = format!(
+                            "agy belum login atau sesi autentikasi tidak valid ({detail}). Jalankan '{binary}' sekali secara manual di terminal server untuk login, lalu klik 'Cek Ulang'."
+                        );
+                        tracing::warn!(%msg, "Pengecekan login agy gagal — worker antrean ditahan");
+                        AgyAuthStatus::NotAuthenticated(msg)
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(t) = stdout_task {
+                            t.abort();
+                        }
+                        if let Some(t) = stderr_task {
+                            t.abort();
+                        }
+                        let msg = format!(
+                            "Gagal membaca hasil pengecekan '{binary}': {err}. Pastikan agy terpasang dan sudah login."
+                        );
+                        tracing::warn!(%msg, "Pengecekan login agy gagal — worker antrean ditahan");
+                        AgyAuthStatus::NotAuthenticated(msg)
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        if let Some(t) = stdout_task {
+                            t.abort();
+                        }
+                        if let Some(t) = stderr_task {
+                            t.abort();
+                        }
+                        let msg = format!(
+                            "Pengecekan login '{binary}' melebihi timeout ({timeout_secs}d). Jalankan '{binary}' secara manual di server untuk memastikan login aktif."
+                        );
+                        tracing::warn!(%msg, "Pengecekan login agy timeout — worker antrean ditahan");
+                        AgyAuthStatus::NotAuthenticated(msg)
+                    }
                 }
-                Ok(Ok(output)) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    let detail = first_meaningful_line(&stderr)
-                        .or_else(|| first_meaningful_line(&stdout))
-                        .unwrap_or_else(|| format!("exit code {:?}", output.status.code()));
-                    let msg = format!(
-                        "agy belum login atau sesi autentikasi tidak valid ({detail}). Jalankan '{binary}' sekali secara manual di terminal server untuk login, lalu klik 'Cek Ulang'."
-                    );
-                    tracing::warn!(%msg, "Pengecekan login agy gagal — worker antrean ditahan");
-                    AgyAuthStatus::NotAuthenticated(msg)
-                }
-                Ok(Err(err)) => {
-                    let msg = format!(
-                        "Gagal membaca hasil pengecekan '{binary}': {err}. Pastikan agy terpasang dan sudah login."
-                    );
-                    tracing::warn!(%msg, "Pengecekan login agy gagal — worker antrean ditahan");
-                    AgyAuthStatus::NotAuthenticated(msg)
-                }
-                Err(_) => {
-                    let msg = format!(
-                        "Pengecekan login '{binary}' melebihi timeout ({timeout_secs}d). Jalankan '{binary}' secara manual di server untuk memastikan login aktif."
-                    );
-                    tracing::warn!(%msg, "Pengecekan login agy timeout — worker antrean ditahan");
-                    AgyAuthStatus::NotAuthenticated(msg)
-                }
-            },
+            }
             Err(err) => {
                 let msg = format!(
                     "Binary '{binary}' tidak ditemukan atau tidak dapat dijalankan: {err}. Periksa agy.binary di config.toml."
@@ -167,6 +205,21 @@ impl AgyHealthMonitor {
 
         *self.status.write().expect("agy auth status lock poisoned") = result.clone();
         result
+    }
+}
+
+async fn collect_pipe_briefly(
+    task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+) -> Vec<u8> {
+    let Some(mut handle) = task else {
+        return Vec::new();
+    };
+    match tokio::time::timeout(Duration::from_millis(250), &mut handle).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            handle.abort();
+            Vec::new()
+        }
     }
 }
 

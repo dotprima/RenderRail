@@ -18,7 +18,7 @@ use renderrail::{
     workspace::ProjectWorkspace,
 };
 
-static M4_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static RECOVERY_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn dummy_cli_path() -> String {
     let target_dir = std::env::var("CARGO_TARGET_DIR")
@@ -95,13 +95,13 @@ fn base_config(output_dir: PathBuf) -> AppConfig {
 
 #[tokio::test]
 async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
-    let _guard = M4_TEST_MUTEX.lock().await;
-    let tmp = std::env::temp_dir().join(format!("rr_m4_rec_{}", Uuid::new_v4()));
+    let _guard = RECOVERY_TEST_MUTEX.lock().await;
+    let tmp = std::env::temp_dir().join(format!("rr_recovery_rec_{}", Uuid::new_v4()));
     let cfg = Arc::new(base_config(tmp.clone()));
     let pool = common::connect_test_db().await;
 
     // Job A: PROCESSING, attempts=1 < max_attempts=3 -> harus kembali PENDING dengan attempts tetap 1.
-    let job_a = db::jobs::create(&pool, "m4-orphan-requeue", 3, None, false)
+    let job_a = db::jobs::create(&pool, "orphan-requeue", 3, None, false)
         .await
         .unwrap();
     sqlx::query("UPDATE jobs SET status = 'PROCESSING', attempts = 1, started_at = CURRENT_TIMESTAMP(3) WHERE id = ?")
@@ -111,7 +111,7 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
         .unwrap();
 
     // Job B: PROCESSING, attempts=2 == max_attempts=2 -> harus menjadi FAILED agar max_attempts dihormati.
-    let job_b = db::jobs::create(&pool, "m4-orphan-fail", 2, None, false)
+    let job_b = db::jobs::create(&pool, "orphan-fail", 2, None, false)
         .await
         .unwrap();
     sqlx::query("UPDATE jobs SET status = 'PROCESSING', attempts = 2, started_at = CURRENT_TIMESTAMP(3) WHERE id = ?")
@@ -121,11 +121,11 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
         .unwrap();
 
     // Sesi INTERACTIVE OPEN tanpa tmux aktif -> harus menjadi DISCONNECTED.
-    let sess_int = db::sessions::create(&pool, "m4-orphan-int", "INTERACTIVE", None, None)
+    let sess_int = db::sessions::create(&pool, "orphan-int", "INTERACTIVE", None, None)
         .await
         .unwrap();
     // Sesi JOB OPEN yatim -> harus menjadi CLOSED.
-    let sess_job = db::sessions::create(&pool, "m4-orphan-job", "JOB", None, None)
+    let sess_job = db::sessions::create(&pool, "orphan-job", "JOB", None, None)
         .await
         .unwrap();
 
@@ -176,8 +176,8 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
 
 #[tokio::test]
 async fn agy_auth_failure_holds_worker_queue_without_crashing() {
-    let _guard = M4_TEST_MUTEX.lock().await;
-    let tmp = std::env::temp_dir().join(format!("rr_m4_auth_{}", Uuid::new_v4()));
+    let _guard = RECOVERY_TEST_MUTEX.lock().await;
+    let tmp = std::env::temp_dir().join(format!("rr_recovery_auth_{}", Uuid::new_v4()));
     let mut cfg = base_config(tmp.clone());
     cfg.agy.skip_auth_check = false;
     cfg.agy.auth_check_args = vec!["-p".into(), "ALWAYS_FAIL".into()];
@@ -204,7 +204,7 @@ async fn agy_auth_failure_holds_worker_queue_without_crashing() {
     ));
     worker.start();
 
-    let job = db::jobs::create(&pool, "m4-blocked-job", 1, None, false)
+    let job = db::jobs::create(&pool, "blocked-job", 1, None, false)
         .await
         .unwrap();
     worker.notify_new_job();
@@ -225,8 +225,8 @@ async fn agy_auth_failure_holds_worker_queue_without_crashing() {
 
 #[tokio::test]
 async fn job_timeout_terminates_process_and_cleans_partial_output() {
-    let _guard = M4_TEST_MUTEX.lock().await;
-    let tmp = std::env::temp_dir().join(format!("rr_m4_timeout_{}", Uuid::new_v4()));
+    let _guard = RECOVERY_TEST_MUTEX.lock().await;
+    let tmp = std::env::temp_dir().join(format!("rr_recovery_timeout_{}", Uuid::new_v4()));
     let out_dir = tmp.join("out");
     fs::create_dir_all(&out_dir).unwrap();
 
@@ -293,8 +293,8 @@ async fn job_timeout_terminates_process_and_cleans_partial_output() {
 
 #[tokio::test]
 async fn max_active_sessions_limit_enforced() {
-    let _guard = M4_TEST_MUTEX.lock().await;
-    let tmp = std::env::temp_dir().join(format!("rr_m4_limit_{}", Uuid::new_v4()));
+    let _guard = RECOVERY_TEST_MUTEX.lock().await;
+    let tmp = std::env::temp_dir().join(format!("rr_recovery_limit_{}", Uuid::new_v4()));
     let mut cfg = base_config(tmp);
     cfg.pty.max_active_sessions = 1;
     let cfg = Arc::new(cfg);
@@ -304,12 +304,12 @@ async fn max_active_sessions_limit_enforced() {
     let sessions = Arc::new(SessionManager::new(pool.clone(), cfg, workspace.clone()));
 
     let s1 = sessions
-        .create_interactive_session(Some("m4-limit-1".into()), None)
+        .create_interactive_session(Some("session-limit-1".into()), None)
         .await
         .expect("sesi pertama harus berhasil");
 
     let err = sessions
-        .create_interactive_session(Some("m4-limit-2".into()), None)
+        .create_interactive_session(Some("session-limit-2".into()), None)
         .await
         .expect_err("sesi kedua harus ditolak oleh batas max_active_sessions");
     assert!(err.to_string().contains("Batas maksimal sesi interaktif"));
@@ -317,7 +317,7 @@ async fn max_active_sessions_limit_enforced() {
     sessions.close_session(&s1.id).await.unwrap();
 
     let s2 = sessions
-        .create_interactive_session(Some("m4-limit-2-ok".into()), None)
+        .create_interactive_session(Some("session-limit-2-ok".into()), None)
         .await
         .expect("setelah sesi 1 ditutup, sesi baru harus berhasil");
     sessions.close_session(&s2.id).await.unwrap();
@@ -335,13 +335,13 @@ async fn max_active_sessions_limit_enforced() {
 
 #[tokio::test]
 async fn cleanup_removes_only_expired_closed_session_messages() {
-    let _guard = M4_TEST_MUTEX.lock().await;
-    let tmp = std::env::temp_dir().join(format!("rr_m4_clean_{}", Uuid::new_v4()));
+    let _guard = RECOVERY_TEST_MUTEX.lock().await;
+    let tmp = std::env::temp_dir().join(format!("rr_recovery_clean_{}", Uuid::new_v4()));
     let _cfg = base_config(tmp);
     let pool = common::connect_test_db().await;
 
     // 1. Sesi CLOSED 45 hari lalu -> pesan harus terhapus.
-    let old_sess = db::sessions::create(&pool, "m4-clean-old", "INTERACTIVE", None, None)
+    let old_sess = db::sessions::create(&pool, "cleanup-old", "INTERACTIVE", None, None)
         .await
         .unwrap();
     sqlx::query(
@@ -353,7 +353,7 @@ async fn cleanup_removes_only_expired_closed_session_messages() {
     .unwrap();
 
     // 2. Sesi CLOSED 2 hari lalu -> pesan harus dipertahankan.
-    let recent_sess = db::sessions::create(&pool, "m4-clean-recent", "INTERACTIVE", None, None)
+    let recent_sess = db::sessions::create(&pool, "cleanup-recent", "INTERACTIVE", None, None)
         .await
         .unwrap();
     sqlx::query(
@@ -365,7 +365,7 @@ async fn cleanup_removes_only_expired_closed_session_messages() {
     .unwrap();
 
     // 3. Sesi OPEN -> pesan harus dipertahankan.
-    let open_sess = db::sessions::create(&pool, "m4-clean-open", "INTERACTIVE", None, None)
+    let open_sess = db::sessions::create(&pool, "cleanup-open", "INTERACTIVE", None, None)
         .await
         .unwrap();
 
@@ -439,13 +439,13 @@ async fn cleanup_removes_only_expired_closed_session_messages() {
 async fn tmux_session_survives_server_restart_and_reattaches() {
     use renderrail::{ansi::sanitize_ansi, pty::tmux};
 
-    let _guard = M4_TEST_MUTEX.lock().await;
+    let _guard = RECOVERY_TEST_MUTEX.lock().await;
     if !tmux::is_tmux_available() {
         eprintln!("tmux tidak tersedia, melewati test reattach tmux");
         return;
     }
 
-    let tmp = std::env::temp_dir().join(format!("rr_m4_tmux_{}", Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("rr_recovery_tmux_{}", Uuid::new_v4()));
     let mut cfg = base_config(tmp);
     cfg.agy.use_tmux = true;
     let cfg = Arc::new(cfg);
@@ -460,7 +460,7 @@ async fn tmux_session_survives_server_restart_and_reattaches() {
         workspace.clone(),
     ));
     let sess = mgr1
-        .create_interactive_session(Some("m4-tmux-restart".into()), None)
+        .create_interactive_session(Some("tmux-restart".into()), None)
         .await
         .expect("create tmux session");
     let tname = sess.tmux_name.clone().expect("tmux_name harus terisi");

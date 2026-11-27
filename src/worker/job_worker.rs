@@ -199,7 +199,7 @@ impl JobWorker {
             "Menjalankan job headless"
         );
 
-        // Tentukan folder kerja & output: project milik job (wajib di v2), fallback ke output_dir untuk data lama.
+        // Tentukan folder kerja & output: gunakan project milik job, fallback ke output_dir untuk data lama.
         let work_dir = match job.project_id {
             Some(pid) => match self.workspace.resolve_project_by_id(pid).await {
                 Ok((_, dir)) => dir,

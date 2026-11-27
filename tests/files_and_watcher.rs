@@ -34,7 +34,7 @@ use renderrail::{
 
 async fn setup_files_test_state() -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
-    let ws_root = common::temp_workspace_dir("rr_v2m4_ws");
+    let ws_root = common::temp_workspace_dir("rr_files_ws");
     let pool = common::connect_test_db().await;
     let config = Arc::new(AppConfig {
         server: ServerConfig {
@@ -127,7 +127,7 @@ async fn file_endpoint_enforces_auth_path_jail_range_and_security_headers() {
     let (state, cookie) = setup_files_test_state().await;
     let (project, proj_dir) = state
         .workspace
-        .allocate_new_project(Some("v2m4-files-sec"))
+        .allocate_new_project(Some("files-sec"))
         .await
         .expect("allocate project");
     let pid = project.id;
@@ -354,7 +354,7 @@ async fn file_watcher_ws_enforces_auth_origin_and_streams_live_events() {
     let (state, cookie) = setup_files_test_state().await;
     let (project, proj_dir) = state
         .workspace
-        .allocate_new_project(Some("v2m4-ws-watch"))
+        .allocate_new_project(Some("files-ws-watch"))
         .await
         .expect("allocate project");
     let pid = project.id;
