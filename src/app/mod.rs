@@ -10,7 +10,9 @@ use leptos_router::{
 
 use crate::server_fns::auth::check_auth;
 
-use self::pages::{login::LoginPage, queue::QueuePage, sessions::SessionsPage};
+use self::pages::{
+    login::LoginPage, queue::QueuePage, session_detail::SessionDetailPage, sessions::SessionsPage,
+};
 
 #[derive(Clone, Copy)]
 pub struct AuthRefresh(pub RwSignal<u64>);
@@ -71,6 +73,14 @@ pub fn App() -> impl IntoView {
                     view=move || view! {
                         <RequireAuth auth_resource>
                             <SessionsPage/>
+                        </RequireAuth>
+                    }
+                />
+                <Route
+                    path=path!("/sessions/:id")
+                    view=move || view! {
+                        <RequireAuth auth_resource>
+                            <SessionDetailPage/>
                         </RequireAuth>
                     }
                 />

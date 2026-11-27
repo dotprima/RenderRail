@@ -1,0 +1,354 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::HeaderMap,
+    response::Response,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::sync::broadcast;
+
+use crate::{
+    db::{self, sessions::SessionRecord},
+    error::AppError,
+    protocol::{ClientWsMessage, ServerWsMessage},
+    pty::{batcher::split_utf8_chunks, SessionEvent},
+    state::AppState,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct WsQuery {
+    #[serde(default)]
+    pub last_seq: u64,
+}
+
+pub async fn session_ws(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<WsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, AppError> {
+    state.auth.require_authenticated(&headers)?;
+    state.auth.require_origin(&headers)?;
+
+    let session = db::sessions::get_by_id(&state.db, &session_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Sesi tidak ditemukan".into()))?;
+
+    let max_ws_bytes = state.config.server.max_ws_message_bytes;
+
+    Ok(ws
+        .max_message_size(max_ws_bytes)
+        .max_frame_size(max_ws_bytes)
+        .on_upgrade(move |socket| handle_socket(socket, state, session, query.last_seq)))
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    session: SessionRecord,
+    initial_last_seq: u64,
+) {
+    let max_ws_bytes = state.config.server.max_ws_message_bytes;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let live = state.sessions.get_live(&session.id);
+    // Subscribe ke broadcast SEBELUM replay DB agar tidak ada pesan terlewat di celah transisi.
+    let mut live_rx = live.as_ref().map(|s| s.subscribe());
+
+    let mut sent_seq = match send_replay(
+        &mut ws_tx,
+        &state,
+        &session.id,
+        initial_last_seq,
+        &session.status,
+        &session.kind,
+        max_ws_bytes,
+    )
+    .await
+    {
+        Ok(seq) => seq,
+        Err(()) => return,
+    };
+
+    if session.status != "OPEN" || live.is_none() {
+        let status = if session.status == "OPEN" {
+            "DISCONNECTED".to_string()
+        } else {
+            session.status.clone()
+        };
+        let _ = send_json(&mut ws_tx, &ServerWsMessage::Closed { status }, max_ws_bytes).await;
+    }
+
+    loop {
+        tokio::select! {
+            live_evt = recv_live(&mut live_rx), if live_rx.is_some() => {
+                match live_evt {
+                    Ok(SessionEvent::Message(msg)) => {
+                        if msg.seq <= sent_seq {
+                            continue;
+                        }
+                        if send_message_chunks(&mut ws_tx, msg.seq, &msg.direction, &msg.content, &msg.created_at, false, max_ws_bytes).await.is_err() {
+                            break;
+                        }
+                        sent_seq = msg.seq;
+                    }
+                    Ok(SessionEvent::Closed { status }) => {
+                        let _ = send_json(&mut ws_tx, &ServerWsMessage::Closed { status }, max_ws_bytes).await;
+                        live_rx = None;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(session_id = %session.id, skipped, "WS klien tertinggal, mengirim resync_required");
+                        if send_json(
+                            &mut ws_tx,
+                            &ServerWsMessage::ResyncRequired { reason: "lagged".into() },
+                            max_ws_bytes,
+                        ).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let _ = send_json(
+                            &mut ws_tx,
+                            &ServerWsMessage::Closed { status: "CLOSED".into() },
+                            max_ws_bytes,
+                        ).await;
+                        live_rx = None;
+                    }
+                }
+            }
+            incoming = ws_rx.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if text.len() > max_ws_bytes {
+                            let _ = send_json(
+                                &mut ws_tx,
+                                &ServerWsMessage::Error { message: "Frame WebSocket melebihi batas ukuran".into() },
+                                max_ws_bytes,
+                            ).await;
+                            continue;
+                        }
+                        let parsed = match serde_json::from_str::<ClientWsMessage>(&text) {
+                            Ok(cmd) => cmd,
+                            Err(_) => {
+                                let _ = send_json(
+                                    &mut ws_tx,
+                                    &ServerWsMessage::Error { message: "Format pesan WebSocket tidak valid".into() },
+                                    max_ws_bytes,
+                                ).await;
+                                continue;
+                            }
+                        };
+
+                        match parsed {
+                            ClientWsMessage::Sync { last_seq } => {
+                                let current_status = db::sessions::get_by_id(&state.db, &session.id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.status)
+                                    .unwrap_or_else(|| session.status.clone());
+                                match send_replay(
+                                    &mut ws_tx,
+                                    &state,
+                                    &session.id,
+                                    last_seq,
+                                    &current_status,
+                                    &session.kind,
+                                    max_ws_bytes,
+                                ).await {
+                                    Ok(replayed) => {
+                                        sent_seq = sent_seq.max(replayed);
+                                    }
+                                    Err(()) => break,
+                                }
+                            }
+                            ClientWsMessage::Input { data } => {
+                                if session.kind != "INTERACTIVE" {
+                                    let _ = send_json(
+                                        &mut ws_tx,
+                                        &ServerWsMessage::Error { message: "Sesi job bersifat read-only".into() },
+                                        max_ws_bytes,
+                                    ).await;
+                                    continue;
+                                }
+                                if data.len() > max_ws_bytes {
+                                    let _ = send_json(
+                                        &mut ws_tx,
+                                        &ServerWsMessage::Error { message: "Input melebihi batas ukuran".into() },
+                                        max_ws_bytes,
+                                    ).await;
+                                    continue;
+                                }
+                                match state.sessions.get_live(&session.id) {
+                                    Some(active) => {
+                                        if let Err(err) = active.send_input(data).await {
+                                            let _ = send_json(
+                                                &mut ws_tx,
+                                                &ServerWsMessage::Error { message: err.to_string() },
+                                                max_ws_bytes,
+                                            ).await;
+                                        }
+                                    }
+                                    None => {
+                                        let _ = send_json(
+                                            &mut ws_tx,
+                                            &ServerWsMessage::Error { message: "Sesi sudah tidak aktif".into() },
+                                            max_ws_bytes,
+                                        ).await;
+                                    }
+                                }
+                            }
+                            ClientWsMessage::Resize { cols, rows } => {
+                                if session.kind == "INTERACTIVE" {
+                                    if let Some(active) = state.sessions.get_live(&session.id) {
+                                        let _ = active.resize(cols, rows).await;
+                                    }
+                                }
+                            }
+                            ClientWsMessage::Ping => {
+                                if send_json(&mut ws_tx, &ServerWsMessage::Pong, max_ws_bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+    // Putusnya WebSocket hanya menutup koneksi ini, tidak menghentikan PTY.
+}
+
+async fn recv_live(
+    opt_rx: &mut Option<broadcast::Receiver<SessionEvent>>,
+) -> Result<SessionEvent, broadcast::error::RecvError> {
+    match opt_rx.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_replay(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    state: &AppState,
+    session_id: &str,
+    from_seq: u64,
+    status: &str,
+    kind: &str,
+    max_ws_bytes: usize,
+) -> Result<u64, ()> {
+    send_json(
+        ws_tx,
+        &ServerWsMessage::ReplayStart {
+            from_seq,
+            status: status.to_string(),
+            kind: kind.to_string(),
+        },
+        max_ws_bytes,
+    )
+    .await?;
+
+    let mut cursor = from_seq;
+    loop {
+        let rows = match db::messages::list_after_seq(&state.db, session_id, cursor, 200).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::error!(session_id, error = %err, "Gagal membaca replay dari MySQL");
+                let _ = send_json(
+                    ws_tx,
+                    &ServerWsMessage::Error {
+                        message: "Gagal memuat riwayat sesi".into(),
+                    },
+                    max_ws_bytes,
+                )
+                .await;
+                return Err(());
+            }
+        };
+
+        if rows.is_empty() {
+            break;
+        }
+
+        for row in rows {
+            let created_at = row.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            send_message_chunks(
+                ws_tx,
+                row.seq,
+                &row.direction,
+                &row.content,
+                &created_at,
+                true,
+                max_ws_bytes,
+            )
+            .await?;
+            cursor = row.seq;
+        }
+    }
+
+    send_json(ws_tx, &ServerWsMessage::ReplayEnd { last_seq: cursor }, max_ws_bytes).await?;
+    Ok(cursor)
+}
+
+async fn send_message_chunks(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    seq: u64,
+    direction: &str,
+    content: &str,
+    created_at: &str,
+    replay: bool,
+    max_ws_bytes: usize,
+) -> Result<(), ()> {
+    let msg = ServerWsMessage::Message {
+        seq,
+        direction: direction.to_string(),
+        content: content.to_string(),
+        created_at: created_at.to_string(),
+        replay,
+    };
+
+    if let Ok(json) = serde_json::to_string(&msg) {
+        if json.len() <= max_ws_bytes {
+            return ws_tx.send(Message::Text(json.into())).await.map_err(|_| ());
+        }
+    }
+
+    // Fallback bila baris historis terlalu besar untuk satu frame WS: potong aman tanpa melebihi batas.
+    let safe_limit = (max_ws_bytes / 2).max(512);
+    for chunk in split_utf8_chunks(content, safe_limit) {
+        let part = ServerWsMessage::Message {
+            seq,
+            direction: direction.to_string(),
+            content: chunk.to_string(),
+            created_at: created_at.to_string(),
+            replay,
+        };
+        send_json(ws_tx, &part, max_ws_bytes).await?;
+    }
+    Ok(())
+}
+
+async fn send_json(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    payload: &ServerWsMessage,
+    max_ws_bytes: usize,
+) -> Result<(), ()> {
+    let json = serde_json::to_string(payload).map_err(|_| ())?;
+    if json.len() > max_ws_bytes {
+        tracing::warn!(len = json.len(), max_ws_bytes, "Frame keluar melebihi batas ukuran WS");
+        return Err(());
+    }
+    ws_tx.send(Message::Text(json.into())).await.map_err(|_| ())
+}

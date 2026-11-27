@@ -139,6 +139,7 @@ pub struct PtyConfig {
     pub flush_interval_ms: u64,
     pub flush_max_bytes: usize,
     pub broadcast_capacity: usize,
+    pub reader_channel_capacity: usize,
 }
 
 impl Default for PtyConfig {
@@ -147,6 +148,7 @@ impl Default for PtyConfig {
             flush_interval_ms: 75,
             flush_max_bytes: 32_768,
             broadcast_capacity: 256,
+            reader_channel_capacity: 512,
         }
     }
 }

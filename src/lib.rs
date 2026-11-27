@@ -1,4 +1,6 @@
+pub mod ansi;
 pub mod app;
+pub mod protocol;
 pub mod server_fns;
 
 #[cfg(feature = "ssr")]
@@ -9,6 +11,8 @@ pub mod config;
 pub mod db;
 #[cfg(feature = "ssr")]
 pub mod error;
+#[cfg(feature = "ssr")]
+pub mod pty;
 #[cfg(feature = "ssr")]
 pub mod routes;
 #[cfg(feature = "ssr")]

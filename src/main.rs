@@ -23,7 +23,9 @@ mod server {
         app::{shell, App},
         auth::{extract_client_ip, password, AuthService, ClientIp},
         config::AppConfig,
-        db, routes,
+        db,
+        pty::SessionManager,
+        routes,
         state::AppState,
     };
 
@@ -39,7 +41,9 @@ mod server {
                     return Ok(());
                 }
                 "-h" | "--help" => {
-                    println!("Penggunaan:\n  renderrail                     Jalankan web server\n  renderrail hash-password       Buat hash Argon2 secara interaktif\n  renderrail hash-password --stdin  Baca password dari stdin");
+                    println!(
+                        "Penggunaan:\n  renderrail                     Jalankan web server\n  renderrail hash-password       Buat hash Argon2 secara interaktif\n  renderrail hash-password --stdin  Baca password dari stdin"
+                    );
                     return Ok(());
                 }
                 other => {
@@ -56,6 +60,7 @@ mod server {
 
         let pool = db::connect_and_migrate(&config.database).await?;
         let auth = Arc::new(AuthService::from_config(&config)?);
+        let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
 
         let mut conf = get_configuration(None)?;
         conf.leptos_options.site_addr = addr;
@@ -66,12 +71,14 @@ mod server {
             config: config.clone(),
             db: pool,
             auth,
+            sessions: sessions.clone(),
         };
 
         let leptos_routes = generate_route_list(App);
 
         let app = Router::new()
             .route("/healthz", get(routes::health::healthz))
+            .route("/ws/sessions/{id}", get(routes::ws::session_ws))
             .route(
                 "/api/{*fn_name}",
                 get(server_fn_handler).post(server_fn_handler),
@@ -88,9 +95,37 @@ mod server {
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+        tracing::info!("Shutdown diterima, melakukan flush akhir sesi aktif...");
+        sessions.shutdown_graceful().await;
+        tracing::info!("RenderRail berhenti dengan bersih");
+
         Ok(())
+    }
+
+    async fn shutdown_signal() {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sigterm) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sigterm.recv().await;
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
     }
 
     async fn server_fn_handler(

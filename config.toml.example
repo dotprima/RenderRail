@@ -47,6 +47,7 @@ prompt_marker = ""
 flush_interval_ms = 75
 flush_max_bytes = 32768
 broadcast_capacity = 256
+reader_channel_capacity = 512
 
 [cleanup]
 enabled = false

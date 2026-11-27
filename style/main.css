@@ -252,6 +252,222 @@ a:hover {
     color: #fca5a5;
 }
 
+.badge-neutral {
+    background: rgba(147, 156, 173, 0.16);
+    color: var(--text-muted);
+}
+
+.btn-sm {
+    min-height: 34px;
+    padding: 6px 10px;
+    font-size: 13px;
+}
+
+.create-bar {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 14px;
+    padding: 14px;
+}
+
+.filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.chip {
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.chip-active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+}
+
+.session-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.session-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px;
+}
+
+.session-card-main {
+    min-width: 0;
+    flex: 1;
+}
+
+.session-card-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+.session-name {
+    font-weight: 600;
+    font-size: 15px;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.session-meta {
+    font-size: 12px;
+}
+
+.session-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.detail-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    height: calc(100vh - 96px);
+    min-height: 460px;
+}
+
+.detail-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+}
+
+.detail-title-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+
+.back-link {
+    font-size: 14px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.detail-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.conn-pill {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+}
+
+.conn-ok {
+    color: #86efac;
+    border-color: rgba(34, 197, 94, 0.4);
+}
+
+.conn-warn {
+    color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.4);
+}
+
+.conn-err {
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.4);
+}
+
+.terminal-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: #0b0d11;
+}
+
+.terminal-view {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.45;
+}
+
+.terminal-empty {
+    padding: 16px 0;
+}
+
+.msg-row {
+    margin: 0;
+}
+
+.msg-in {
+    background: rgba(59, 130, 246, 0.12);
+    border-left: 2px solid var(--accent);
+    padding: 2px 8px;
+    margin: 4px 0;
+    border-radius: 4px;
+}
+
+.msg-content {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: inherit;
+    font-size: inherit;
+}
+
+.jump-btn {
+    position: absolute;
+    right: 14px;
+    bottom: 12px;
+    background: var(--bg-elevated);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+}
+
+.input-bar {
+    display: flex;
+    gap: 8px;
+    padding: 10px 12px;
+    align-items: center;
+}
+
+.input-mono {
+    font-family: var(--font-mono);
+    font-size: 14px;
+}
+
+.readonly-bar {
+    padding: 12px 14px;
+    text-align: center;
+}
+
 .grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -264,11 +480,33 @@ a:hover {
     }
 
     .main-container {
-        padding: 14px 12px 28px;
+        padding: 12px 10px 16px;
     }
 
     .auth-wrap {
         margin: 24px auto;
+    }
+
+    .create-bar {
+        flex-direction: column;
+    }
+
+    .session-card {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .session-card-actions {
+        justify-content: flex-end;
+    }
+
+    .detail-shell {
+        height: calc(100dvh - 82px);
+    }
+
+    .input-bar {
+        gap: 6px;
+        padding: 8px;
     }
 
     .grid-2 {
