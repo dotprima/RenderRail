@@ -1,5 +1,6 @@
 pub mod jobs;
 pub mod messages;
+pub mod projects;
 pub mod sessions;
 
 use std::time::Duration;

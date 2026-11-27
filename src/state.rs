@@ -6,7 +6,7 @@ use sqlx::MySqlPool;
 
 use crate::{
     agy_check::AgyHealthMonitor, auth::AuthService, config::AppConfig, pty::SessionManager,
-    worker::JobWorker,
+    worker::JobWorker, workspace::ProjectWorkspace,
 };
 
 #[derive(Clone, FromRef)]
@@ -16,6 +16,7 @@ pub struct AppState {
     pub db: MySqlPool,
     pub auth: Arc<AuthService>,
     pub agy_health: Arc<AgyHealthMonitor>,
+    pub workspace: Arc<ProjectWorkspace>,
     pub sessions: Arc<SessionManager>,
     pub worker: Arc<JobWorker>,
 }

@@ -4,7 +4,7 @@ use leptos_router::{components::A, hooks::use_params_map};
 use crate::{
     app::{
         components::{
-            badges::StatusBadge,
+            badges::{PermissionWarningBadge, StatusBadge},
             icons::IconArrowLeft,
             states::AlertBanner,
         },
@@ -596,6 +596,28 @@ pub fn SessionDetailPage() -> impl IntoView {
                         </Suspense>
                     </div>
                     <div class="detail-controls">
+                        <Suspense fallback=|| ()>
+                            {move || match session_res.get() {
+                                Some(Ok(sess)) => {
+                                    let proj_badge = match (sess.project_id, sess.project_dir_name) {
+                                        (Some(_), Some(dir)) => view! {
+                                            <span class="badge badge-project">{dir}</span>
+                                        }.into_any(),
+                                        _ => view! {
+                                            <span class="badge badge-muted">"project dihapus"</span>
+                                        }.into_any(),
+                                    };
+                                    let perm_badge = sess.full_permission_mode.then(|| view! {
+                                        <PermissionWarningBadge/>
+                                    });
+                                    view! {
+                                        {proj_badge}
+                                        {perm_badge}
+                                    }.into_any()
+                                }
+                                _ => ().into_any(),
+                            }}
+                        </Suspense>
                         <StatusBadge status=Signal::derive(move || session_status.get())/>
                         <Show when=move || session_status.get() == "OPEN">
                             <button

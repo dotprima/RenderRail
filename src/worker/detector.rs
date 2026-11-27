@@ -10,7 +10,7 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{config::WorkerConfig, error::AppError};
+use crate::{config::WorkerConfig, error::AppError, workspace::jail::is_within_root};
 
 #[derive(Debug, Clone)]
 pub struct FileSnapshotEntry {
@@ -22,6 +22,8 @@ pub struct FileSnapshotEntry {
 pub struct DetectionContext {
     pub exit_code: Option<i32>,
     pub reported_output_path: Option<String>,
+    /// Diisi bila baris `result` stream-json menyatakan `status == "ERROR"` atau `finished_reason == "error"`.
+    pub stream_result_error: Option<String>,
     pub last_error: Option<String>,
     pub output_dir: PathBuf,
     pub baseline_files: HashMap<PathBuf, FileSnapshotEntry>,
@@ -51,6 +53,17 @@ impl CompletionDetector for ExitCodeDetector {
         ctx: &'a DetectionContext,
     ) -> Pin<Box<dyn Future<Output = CompletionOutcome> + Send + 'a>> {
         Box::pin(async move {
+            // Baris `result` berstatus ERROR / finished_reason=error wajib menggagalkan job
+            // walau exit code proses 0.
+            if let Some(ref stream_err) = ctx.stream_result_error {
+                let reason = match ctx.exit_code {
+                    Some(code) => format!("Stream result gagal (exit {code}): {stream_err}"),
+                    None => format!("Stream result gagal: {stream_err}"),
+                };
+                return CompletionOutcome::Failed { reason };
+            }
+
+            // Sebaliknya, exit code non-zero selalu dianggap gagal walau ada baris `result` sukses.
             match ctx.exit_code {
                 Some(0) => {
                     let candidate = detect_output_candidate(ctx);
@@ -62,7 +75,7 @@ impl CompletionDetector for ExitCodeDetector {
                     let detail = ctx
                         .last_error
                         .as_deref()
-                        .map(|e| format!(" (exit {code}): {e}"))
+                        .map(|e| format!("Proses gagal (exit {code}): {e}"))
                         .unwrap_or_else(|| format!("Proses keluar dengan exit code {code}"));
                     CompletionOutcome::Failed { reason: detail }
                 }
@@ -217,40 +230,12 @@ pub fn build_detector(cfg: &WorkerConfig) -> Arc<dyn CompletionDetector> {
 }
 
 /// Memastikan `candidate` benar-benar berada di dalam `output_dir` setelah canonicalize
-/// untuk mencegah path traversal (mis. `../` atau symlink keluar direktori).
+/// menggunakan path jail (menolak `..`, path keluar root, maupun symlink escape).
 pub fn resolve_safe_output_path(output_dir: &Path, candidate: &Path) -> Result<PathBuf, AppError> {
-    let canon_dir = fs::canonicalize(output_dir).map_err(|e| {
-        AppError::NotFound(format!(
-            "Direktori output '{}' tidak ditemukan: {e}",
-            output_dir.display()
-        ))
-    })?;
-
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        // Coba relatif terhadap output_dir terlebih dahulu, lalu relatif terhadap cwd bila perlu.
-        let under_output = canon_dir.join(candidate);
-        if under_output.exists() {
-            under_output
-        } else {
-            candidate.to_path_buf()
-        }
-    };
-
-    let canon_file = fs::canonicalize(&joined)
-        .map_err(|_| AppError::NotFound("File output tidak ditemukan".into()))?;
-
-    if !canon_file.starts_with(&canon_dir) {
-        return Err(AppError::Forbidden(
-            "Akses file di luar output_dir ditolak".into(),
-        ));
-    }
-
+    let canon_file = is_within_root(output_dir, candidate)?;
     if !canon_file.is_file() {
         return Err(AppError::NotFound("Path output bukan file reguler".into()));
     }
-
     Ok(canon_file)
 }
 
@@ -329,6 +314,8 @@ fn detect_output_candidate(ctx: &DetectionContext) -> Option<PathBuf> {
 pub struct ParsedStreamEvent {
     pub output_path: Option<String>,
     pub error_message: Option<String>,
+    /// True jika event `result` secara eksplisit menyatakan gagal (`status: ERROR` atau `finished_reason: error`).
+    pub result_failed: bool,
 }
 
 /// Parse satu baris NDJSON `stream-json` dari `agy` untuk mengekstrak path output atau pesan error.
@@ -407,6 +394,7 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
                         .map(|s| s.eq_ignore_ascii_case("error"))
                         .unwrap_or(false);
                     if status_err || finished_err {
+                        out.result_failed = true;
                         for key in ["error", "message", "detail"] {
                             if let Some(msg) = res.get(key).and_then(Value::as_str) {
                                 if !msg.trim().is_empty() {
@@ -417,6 +405,10 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
                                 }
                             }
                         }
+                        if out.error_message.is_none() {
+                            out.error_message =
+                                Some("Event result melaporkan status ERROR".to_string());
+                        }
                     }
                 }
             }
@@ -424,12 +416,32 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
         }
     }
 
+    let is_result_type = val
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|t| t.eq_ignore_ascii_case("result"))
+        .unwrap_or(false);
+    let top_status_err = val
+        .get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.eq_ignore_ascii_case("error"))
+        .unwrap_or(false)
+        || val
+            .get("finished_reason")
+            .and_then(Value::as_str)
+            .map(|s| s.eq_ignore_ascii_case("error"))
+            .unwrap_or(false);
     let is_err_type = val
         .get("type")
         .and_then(Value::as_str)
         .map(|t| t.eq_ignore_ascii_case("error"))
         .unwrap_or(false)
-        || val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+        || val.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+        || (is_result_type && top_status_err);
+
+    if is_result_type && (top_status_err || val.get("is_error").and_then(Value::as_bool).unwrap_or(false)) {
+        out.result_failed = true;
+    }
 
     if is_err_type && out.error_message.is_none() {
         for key in ["message", "error", "detail"] {
@@ -439,6 +451,9 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
                     break;
                 }
             }
+        }
+        if out.result_failed && out.error_message.is_none() {
+            out.error_message = Some("Event result melaporkan status ERROR".to_string());
         }
     }
 
@@ -468,7 +483,44 @@ mod tests {
         let ev4 = parse_stream_json_line(
             r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection\nAvailable models:","finished_reason":"error"}}"#,
         );
+        assert!(ev4.result_failed);
         assert_eq!(ev4.error_message.as_deref(), Some("invalid model selection"));
+    }
+
+    #[tokio::test]
+    async fn exit_code_detector_fails_on_stream_result_error_even_with_exit_0() {
+        let det = ExitCodeDetector;
+        let ctx = DetectionContext {
+            exit_code: Some(0),
+            reported_output_path: None,
+            stream_result_error: Some("model quota exceeded".into()),
+            last_error: None,
+            output_dir: std::env::temp_dir(),
+            baseline_files: HashMap::new(),
+            observed_text: None,
+        };
+        assert!(
+            matches!(det.evaluate(&ctx).await, CompletionOutcome::Failed { .. }),
+            "result ERROR harus dianggap gagal walau exit code 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_code_detector_fails_on_nonzero_exit_even_without_stream_error() {
+        let det = ExitCodeDetector;
+        let ctx = DetectionContext {
+            exit_code: Some(1),
+            reported_output_path: None,
+            stream_result_error: None,
+            last_error: None,
+            output_dir: std::env::temp_dir(),
+            baseline_files: HashMap::new(),
+            observed_text: None,
+        };
+        assert!(
+            matches!(det.evaluate(&ctx).await, CompletionOutcome::Failed { .. }),
+            "exit code non-zero tidak boleh dianggap sukses walau ada event result"
+        );
     }
 
     #[test]
@@ -496,6 +548,7 @@ mod tests {
         let ok_ctx = DetectionContext {
             exit_code: None,
             reported_output_path: None,
+            stream_result_error: None,
             last_error: None,
             output_dir: std::env::temp_dir(),
             baseline_files: HashMap::new(),

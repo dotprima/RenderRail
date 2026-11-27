@@ -17,15 +17,24 @@ login_rate_limit_per_minute = 10
 url = "mysql://root:@127.0.0.1:3306/renderrail"
 max_connections = 10
 
+[workspace]
+# Folder akar untuk setiap project-N (pemisahan organisasi, BUKAN sandbox keamanan)
+root = "./projects"
+watch_debounce_ms = 250
+watch_ignore = [".git", "node_modules", "__pycache__"]
+max_dir_entries = 1000
+max_text_preview_bytes = 2097152
+
 [agy]
 binary = "agy"
 working_dir = "."
-# Argumen untuk sesi PTY interaktif manual
-interactive_args = []
-# Argumen untuk job queue headless (-p <prompt> ditambahkan otomatis tanpa shell).
-# Catatan keamanan: flag seperti "--dangerously-skip-permissions" hanya boleh
-# diaktifkan secara eksplisit di sini jika berjalan di working_dir khusus dan user non-root.
-job_args = ["--output-format", "stream-json"]
+# Argumen default sesi PTY interaktif (dijalankan dengan cwd = folder project-N).
+# PERINGATAN KEAMANAN: "--dangerously-skip-permissions" memberi agy izin penuh menulis/mengeksekusi
+# tanpa konfirmasi dan bisa mengakses path di luar folder project. Jalankan RenderRail di bawah
+# user Linux terbatas atau container di produksi.
+default_args = ["--dangerously-skip-permissions"]
+# Argumen default job queue headless (-p <prompt> ditambahkan otomatis tanpa shell, cwd = folder project-N).
+job_args = ["--dangerously-skip-permissions", "--output-format", "stream-json"]
 # Aktif di Linux/Unix bila fitur tmux diaktifkan
 use_tmux = true
 close_timeout_secs = 5
@@ -41,10 +50,11 @@ default_max_attempts = 3
 retry_backoff_secs = 5
 # Batas waktu maksimum satu job (detik). 0 = tanpa batas.
 job_timeout_secs = 1800
+# Fallback hanya untuk job historis lama tanpa project_id; job v2 memakai folder project-N.
 output_dir = "./output"
 # Default untuk job: "exit_code". Opsi "prompt_marker" hanya untuk sesi interaktif.
 completion_mode = "exit_code"
-# Cek kedua opsional: pastikan file baru muncul di output_dir dan ukurannya stabil.
+# Cek kedua opsional: pastikan file baru muncul di folder project dan ukurannya stabil.
 verify_output_file = false
 output_file_stable_ms = 1500
 prompt_marker = ""

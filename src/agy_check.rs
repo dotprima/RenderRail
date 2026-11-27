@@ -49,24 +49,28 @@ impl AgyHealthMonitor {
 
     pub fn dto(&self) -> SystemStatusDto {
         let tmux_available = self.config.agy.use_tmux && tmux::is_tmux_available();
+        let full_permission_mode = self.config.agy.has_full_permission_flag();
         match self.current() {
             AgyAuthStatus::Ready => SystemStatusDto {
                 agy_ready: true,
                 agy_skipped: false,
                 agy_message: None,
                 tmux_available,
+                full_permission_mode,
             },
             AgyAuthStatus::Skipped => SystemStatusDto {
                 agy_ready: true,
                 agy_skipped: true,
                 agy_message: None,
                 tmux_available,
+                full_permission_mode,
             },
             AgyAuthStatus::NotAuthenticated(msg) => SystemStatusDto {
                 agy_ready: false,
                 agy_skipped: false,
                 agy_message: Some(msg),
                 tmux_available,
+                full_permission_mode,
             },
         }
     }

@@ -3,12 +3,16 @@ use leptos::prelude::*;
 use crate::protocol::{SessionDto, SessionMessageDto};
 
 #[cfg(feature = "ssr")]
-fn to_session_dto(row: crate::db::sessions::SessionRecord) -> SessionDto {
+fn to_session_dto(row: crate::db::sessions::SessionRecord, full_permission_mode: bool) -> SessionDto {
     SessionDto {
         id: row.id,
         name: row.name,
         kind: row.kind,
         status: row.status,
+        project_id: row.project_id,
+        project_name: row.project_name,
+        project_dir_name: row.project_dir_name,
+        full_permission_mode,
         created_at: row.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
         closed_at: row
             .closed_at
@@ -52,7 +56,8 @@ pub async fn list_sessions(status_filter: Option<String>) -> Result<Vec<SessionD
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    Ok(rows.into_iter().map(to_session_dto).collect())
+    let full_perm = state.config.agy.has_full_permission_flag();
+    Ok(rows.into_iter().map(|r| to_session_dto(r, full_perm)).collect())
 }
 
 #[server(GetSession, "/api")]
@@ -73,7 +78,8 @@ pub async fn get_session(id: String) -> Result<SessionDto, ServerFnError> {
         .map_err(|e| e.into_server_fn_error())?
         .ok_or_else(|| AppError::NotFound("Sesi tidak ditemukan".into()).into_server_fn_error())?;
 
-    Ok(to_session_dto(row))
+    let full_perm = state.config.agy.has_full_permission_flag();
+    Ok(to_session_dto(row, full_perm))
 }
 
 #[server(GetSessionHistory, "/api")]
@@ -102,7 +108,10 @@ pub async fn get_session_history(
 }
 
 #[server(CreateSession, "/api")]
-pub async fn create_session(name: Option<String>) -> Result<SessionDto, ServerFnError> {
+pub async fn create_session(
+    name: Option<String>,
+    project_id: Option<u64>,
+) -> Result<SessionDto, ServerFnError> {
     use axum::http::HeaderMap;
 
     use crate::state::AppState;
@@ -120,11 +129,12 @@ pub async fn create_session(name: Option<String>) -> Result<SessionDto, ServerFn
 
     let record = state
         .sessions
-        .create_interactive_session(name)
+        .create_interactive_session(name, project_id)
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    Ok(to_session_dto(record))
+    let full_perm = state.config.agy.has_full_permission_flag();
+    Ok(to_session_dto(record, full_perm))
 }
 
 #[server(CloseSession, "/api")]

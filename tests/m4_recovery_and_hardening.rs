@@ -8,11 +8,12 @@ use renderrail::{
     agy_check::{AgyAuthStatus, AgyHealthMonitor},
     config::{
         AgyConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode, DatabaseConfig,
-        PtyConfig, ServerConfig, WorkerConfig,
+        PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
     },
     db::{self, messages::NewSessionMessage},
     pty::SessionManager,
     worker::{cleanup, JobWorker},
+    workspace::ProjectWorkspace,
 };
 
 static M4_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -48,10 +49,14 @@ fn base_config(output_dir: PathBuf) -> AppConfig {
             url: test_db_url(),
             max_connections: 6,
         },
+        workspace: WorkspaceConfig {
+            root: output_dir.join("_projects"),
+            ..WorkspaceConfig::default()
+        },
         agy: AgyConfig {
             binary: dummy_cli_path(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            interactive_args: Vec::new(),
+            default_args: Vec::new(),
             job_args: vec!["--output-format".into(), "stream-json".into()],
             use_tmux: false,
             close_timeout_secs: 2,
@@ -98,7 +103,9 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
     let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
 
     // Job A: PROCESSING, attempts=1 < max_attempts=3 -> harus kembali PENDING dengan attempts tetap 1.
-    let job_a = db::jobs::create(&pool, "m4-orphan-requeue", 3).await.unwrap();
+    let job_a = db::jobs::create(&pool, "m4-orphan-requeue", 3, None, false)
+        .await
+        .unwrap();
     sqlx::query("UPDATE jobs SET status = 'PROCESSING', attempts = 1, started_at = CURRENT_TIMESTAMP(3) WHERE id = ?")
         .bind(&job_a.id)
         .execute(&pool)
@@ -106,7 +113,9 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
         .unwrap();
 
     // Job B: PROCESSING, attempts=2 == max_attempts=2 -> harus menjadi FAILED agar max_attempts dihormati.
-    let job_b = db::jobs::create(&pool, "m4-orphan-fail", 2).await.unwrap();
+    let job_b = db::jobs::create(&pool, "m4-orphan-fail", 2, None, false)
+        .await
+        .unwrap();
     sqlx::query("UPDATE jobs SET status = 'PROCESSING', attempts = 2, started_at = CURRENT_TIMESTAMP(3) WHERE id = ?")
         .bind(&job_b.id)
         .execute(&pool)
@@ -114,15 +123,16 @@ async fn startup_recovery_respects_max_attempts_and_marks_orphan_sessions() {
         .unwrap();
 
     // Sesi INTERACTIVE OPEN tanpa tmux aktif -> harus menjadi DISCONNECTED.
-    let sess_int = db::sessions::create(&pool, "m4-orphan-int", "INTERACTIVE", None)
+    let sess_int = db::sessions::create(&pool, "m4-orphan-int", "INTERACTIVE", None, None)
         .await
         .unwrap();
     // Sesi JOB OPEN yatim -> harus menjadi CLOSED.
-    let sess_job = db::sessions::create(&pool, "m4-orphan-job", "JOB", None)
+    let sess_job = db::sessions::create(&pool, "m4-orphan-job", "JOB", None, None)
         .await
         .unwrap();
 
-    let sessions = Arc::new(SessionManager::new(pool.clone(), cfg.clone()));
+    let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
+    let sessions = Arc::new(SessionManager::new(pool.clone(), cfg.clone(), workspace));
     let report = sessions.recover_on_startup().await.unwrap();
     assert!(report.disconnected >= 1);
     assert!(report.closed_job_sessions >= 1);
@@ -181,16 +191,24 @@ async fn agy_auth_failure_holds_worker_queue_without_crashing() {
     assert!(matches!(st, AgyAuthStatus::NotAuthenticated(_)));
     assert!(!agy_health.is_worker_allowed());
 
-    let sessions = Arc::new(SessionManager::new(pool.clone(), cfg.clone()));
+    let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
+    let sessions = Arc::new(SessionManager::new(
+        pool.clone(),
+        cfg.clone(),
+        workspace.clone(),
+    ));
     let worker = Arc::new(JobWorker::new(
         pool.clone(),
         cfg.clone(),
+        workspace,
         sessions,
         agy_health,
     ));
     worker.start();
 
-    let job = db::jobs::create(&pool, "m4-blocked-job", 1).await.unwrap();
+    let job = db::jobs::create(&pool, "m4-blocked-job", 1, None, false)
+        .await
+        .unwrap();
     worker.notify_new_job();
     tokio::time::sleep(Duration::from_millis(350)).await;
 
@@ -220,16 +238,24 @@ async fn job_timeout_terminates_process_and_cleans_partial_output() {
 
     let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
     let agy_health = Arc::new(AgyHealthMonitor::new(cfg.clone()));
-    let sessions = Arc::new(SessionManager::new(pool.clone(), cfg.clone()));
+    let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
+    let sessions = Arc::new(SessionManager::new(
+        pool.clone(),
+        cfg.clone(),
+        workspace.clone(),
+    ));
     let worker = Arc::new(JobWorker::new(
         pool.clone(),
         cfg.clone(),
+        workspace,
         sessions,
         agy_health,
     ));
     worker.start();
 
-    let job = db::jobs::create(&pool, "SLEEP_JOB:15000", 1).await.unwrap();
+    let job = db::jobs::create(&pool, "SLEEP_JOB:15000", 1, None, false)
+        .await
+        .unwrap();
     worker.notify_new_job();
 
     let mut final_job = None;
@@ -276,15 +302,16 @@ async fn max_active_sessions_limit_enforced() {
     let cfg = Arc::new(cfg);
 
     let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
-    let sessions = Arc::new(SessionManager::new(pool.clone(), cfg));
+    let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
+    let sessions = Arc::new(SessionManager::new(pool.clone(), cfg, workspace.clone()));
 
     let s1 = sessions
-        .create_interactive_session(Some("m4-limit-1".into()))
+        .create_interactive_session(Some("m4-limit-1".into()), None)
         .await
         .expect("sesi pertama harus berhasil");
 
     let err = sessions
-        .create_interactive_session(Some("m4-limit-2".into()))
+        .create_interactive_session(Some("m4-limit-2".into()), None)
         .await
         .expect_err("sesi kedua harus ditolak oleh batas max_active_sessions");
     assert!(err.to_string().contains("Batas maksimal sesi interaktif"));
@@ -292,16 +319,19 @@ async fn max_active_sessions_limit_enforced() {
     sessions.close_session(&s1.id).await.unwrap();
 
     let s2 = sessions
-        .create_interactive_session(Some("m4-limit-2-ok".into()))
+        .create_interactive_session(Some("m4-limit-2-ok".into()), None)
         .await
         .expect("setelah sesi 1 ditutup, sesi baru harus berhasil");
     sessions.close_session(&s2.id).await.unwrap();
 
-    for id in [&s1.id, &s2.id] {
+    for sess in [&s1, &s2] {
         let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
-            .bind(id)
+            .bind(&sess.id)
             .execute(&pool)
             .await;
+        if let Some(pid) = sess.project_id {
+            let _ = workspace.delete_project_safe(pid).await;
+        }
     }
 }
 
@@ -313,7 +343,7 @@ async fn cleanup_removes_only_expired_closed_session_messages() {
     let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
 
     // 1. Sesi CLOSED 45 hari lalu -> pesan harus terhapus.
-    let old_sess = db::sessions::create(&pool, "m4-clean-old", "INTERACTIVE", None)
+    let old_sess = db::sessions::create(&pool, "m4-clean-old", "INTERACTIVE", None, None)
         .await
         .unwrap();
     sqlx::query(
@@ -325,7 +355,7 @@ async fn cleanup_removes_only_expired_closed_session_messages() {
     .unwrap();
 
     // 2. Sesi CLOSED 2 hari lalu -> pesan harus dipertahankan.
-    let recent_sess = db::sessions::create(&pool, "m4-clean-recent", "INTERACTIVE", None)
+    let recent_sess = db::sessions::create(&pool, "m4-clean-recent", "INTERACTIVE", None, None)
         .await
         .unwrap();
     sqlx::query(
@@ -337,7 +367,7 @@ async fn cleanup_removes_only_expired_closed_session_messages() {
     .unwrap();
 
     // 3. Sesi OPEN -> pesan harus dipertahankan.
-    let open_sess = db::sessions::create(&pool, "m4-clean-open", "INTERACTIVE", None)
+    let open_sess = db::sessions::create(&pool, "m4-clean-open", "INTERACTIVE", None, None)
         .await
         .unwrap();
 
@@ -425,9 +455,14 @@ async fn tmux_session_survives_server_restart_and_reattaches() {
     let pool = db::connect_and_migrate(&cfg.database).await.unwrap();
 
     // Server instance #1 membuat sesi di dalam tmux.
-    let mgr1 = Arc::new(SessionManager::new(pool.clone(), cfg.clone()));
+    let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &cfg.workspace.root).unwrap());
+    let mgr1 = Arc::new(SessionManager::new(
+        pool.clone(),
+        cfg.clone(),
+        workspace.clone(),
+    ));
     let sess = mgr1
-        .create_interactive_session(Some("m4-tmux-restart".into()))
+        .create_interactive_session(Some("m4-tmux-restart".into()), None)
         .await
         .expect("create tmux session");
     let tname = sess.tmux_name.clone().expect("tmux_name harus terisi");
@@ -475,7 +510,11 @@ async fn tmux_session_survives_server_restart_and_reattaches() {
     );
 
     // Server instance #2 hidup dan melakukan recover_on_startup -> reattach!
-    let mgr2 = Arc::new(SessionManager::new(pool.clone(), cfg.clone()));
+    let mgr2 = Arc::new(SessionManager::new(
+        pool.clone(),
+        cfg.clone(),
+        workspace.clone(),
+    ));
     let report = mgr2.recover_on_startup().await.unwrap();
     assert!(report.reattached >= 1, "harus berhasil reattach sesi tmux");
 

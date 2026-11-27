@@ -15,6 +15,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub database: DatabaseConfig,
     #[serde(default)]
+    pub workspace: WorkspaceConfig,
+    #[serde(default)]
     pub agy: AgyConfig,
     #[serde(default)]
     pub worker: WorkerConfig,
@@ -24,6 +26,32 @@ pub struct AppConfig {
     pub cleanup: CleanupConfig,
     #[serde(skip)]
     pub auth: AuthSecrets,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceConfig {
+    pub root: PathBuf,
+    pub watch_debounce_ms: u64,
+    pub watch_ignore: Vec<String>,
+    pub max_dir_entries: usize,
+    pub max_text_preview_bytes: usize,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            root: PathBuf::from("./projects"),
+            watch_debounce_ms: 250,
+            watch_ignore: vec![
+                ".git".to_string(),
+                "node_modules".to_string(),
+                "__pycache__".to_string(),
+            ],
+            max_dir_entries: 1000,
+            max_text_preview_bytes: 2 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,7 +105,8 @@ impl Default for DatabaseConfig {
 pub struct AgyConfig {
     pub binary: String,
     pub working_dir: PathBuf,
-    pub interactive_args: Vec<String>,
+    #[serde(alias = "interactive_args")]
+    pub default_args: Vec<String>,
     pub job_args: Vec<String>,
     pub use_tmux: bool,
     pub close_timeout_secs: u64,
@@ -88,13 +117,26 @@ pub struct AgyConfig {
     pub auth_check_timeout_secs: u64,
 }
 
+impl AgyConfig {
+    pub fn has_full_permission_flag(&self) -> bool {
+        self.default_args
+            .iter()
+            .chain(self.job_args.iter())
+            .any(|a| a == "--dangerously-skip-permissions")
+    }
+}
+
 impl Default for AgyConfig {
     fn default() -> Self {
         Self {
             binary: "agy".to_string(),
             working_dir: PathBuf::from("."),
-            interactive_args: Vec::new(),
-            job_args: vec!["--output-format".to_string(), "stream-json".to_string()],
+            default_args: vec!["--dangerously-skip-permissions".to_string()],
+            job_args: vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ],
             use_tmux: true,
             close_timeout_secs: 5,
             skip_auth_check: false,
@@ -215,6 +257,7 @@ impl AppConfig {
             AppConfig {
                 server: ServerConfig::default(),
                 database: DatabaseConfig::default(),
+                workspace: WorkspaceConfig::default(),
                 agy: AgyConfig::default(),
                 worker: WorkerConfig::default(),
                 pty: PtyConfig::default(),
@@ -273,6 +316,11 @@ impl AppConfig {
         if let Ok(v) = env::var("RENDERRAIL_WORKING_DIR") {
             if !v.trim().is_empty() {
                 self.agy.working_dir = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_WORKSPACE_ROOT") {
+            if !v.trim().is_empty() {
+                self.workspace.root = PathBuf::from(v);
             }
         }
         if let Ok(v) = env::var("RENDERRAIL_OUTPUT_DIR") {

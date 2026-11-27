@@ -28,11 +28,19 @@ use crate::{
         build_detector, parse_stream_json_line, resolve_safe_output_path, snapshot_output_dir,
         CompletionDetector, CompletionOutcome, DetectionContext, FileSnapshotEntry,
     },
+    workspace::ProjectWorkspace,
 };
+
+struct StreamMetaUpdate {
+    output_path: Option<String>,
+    error_message: Option<String>,
+    result_failed: bool,
+}
 
 pub struct JobWorker {
     db: MySqlPool,
     config: Arc<AppConfig>,
+    workspace: Arc<ProjectWorkspace>,
     sessions: Arc<SessionManager>,
     agy_health: Arc<AgyHealthMonitor>,
     detector: Arc<dyn CompletionDetector>,
@@ -46,6 +54,7 @@ impl JobWorker {
     pub fn new(
         db: MySqlPool,
         config: Arc<AppConfig>,
+        workspace: Arc<ProjectWorkspace>,
         sessions: Arc<SessionManager>,
         agy_health: Arc<AgyHealthMonitor>,
     ) -> Self {
@@ -54,6 +63,7 @@ impl JobWorker {
         Self {
             db,
             config,
+            workspace,
             sessions,
             agy_health,
             detector,
@@ -188,29 +198,47 @@ impl JobWorker {
             "Menjalankan job headless"
         );
 
-        let output_dir = &self.config.worker.output_dir;
-        if let Err(err) = fs::create_dir_all(output_dir) {
-            let msg = format!("Gagal menyiapkan direktori output: {err}");
-            return self.handle_failure(&job, &msg).await;
-        }
+        // Tentukan folder kerja & output: project milik job (wajib di v2), fallback ke output_dir untuk data lama.
+        let work_dir = match job.project_id {
+            Some(pid) => match self.workspace.resolve_project_by_id(pid).await {
+                Ok((_, dir)) => dir,
+                Err(err) => {
+                    let msg = format!("Folder project #{pid} tidak tersedia: {err}");
+                    return self.handle_failure(&job, &msg).await;
+                }
+            },
+            None => {
+                let legacy = self.config.worker.output_dir.clone();
+                if let Err(err) = fs::create_dir_all(&legacy) {
+                    let msg = format!("Gagal menyiapkan direktori output: {err}");
+                    return self.handle_failure(&job, &msg).await;
+                }
+                legacy
+            }
+        };
 
         // Bersihkan file output sisa percobaan sebelumnya agar tidak dianggap hasil baru.
         if let Some(ref stale) = job.output_path {
-            remove_safe_file(output_dir, Path::new(stale));
+            remove_safe_file(&work_dir, Path::new(stale));
             let _ = db::jobs::clear_output_path(&self.db, &job_id).await;
         }
 
-        let baseline_files = snapshot_output_dir(output_dir);
+        let baseline_files = snapshot_output_dir(&work_dir);
 
         let short_id = &job_id[..job_id.len().min(8)];
-        let session_name = format!("Job {short_id} (#{})", job.attempts);
-        let session = match db::sessions::create(&self.db, &session_name, "JOB", None).await {
-            Ok(s) => s,
-            Err(err) => {
-                let msg = format!("Gagal membuat sesi job: {err}");
-                return self.handle_failure(&job, &msg).await;
-            }
-        };
+        let session_name = job
+            .project_dir_name
+            .as_deref()
+            .map(|d| format!("Job {d} (#{})", job.attempts))
+            .unwrap_or_else(|| format!("Job {short_id} (#{})", job.attempts));
+        let session =
+            match db::sessions::create(&self.db, &session_name, "JOB", None, job.project_id).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = format!("Gagal membuat sesi job: {err}");
+                    return self.handle_failure(&job, &msg).await;
+                }
+            };
         let _ = db::jobs::attach_session(&self.db, &job_id, &session.id).await;
 
         let events_tx = self
@@ -233,9 +261,7 @@ impl JobWorker {
         let mut cmd = Command::new(&self.config.agy.binary);
         cmd.args(&self.config.agy.job_args);
         cmd.arg("-p").arg(&job.prompt);
-        if Path::new(&self.config.agy.working_dir).exists() {
-            cmd.current_dir(&self.config.agy.working_dir);
-        }
+        cmd.current_dir(&work_dir);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -260,7 +286,7 @@ impl JobWorker {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let (meta_tx, mut meta_rx) = mpsc::channel::<(Option<String>, Option<String>)>(64);
+        let (meta_tx, mut meta_rx) = mpsc::channel::<StreamMetaUpdate>(64);
 
         let stdout_task = stdout.map(|out| {
             let log_tx = log_tx.clone();
@@ -269,9 +295,16 @@ impl JobWorker {
                 let mut lines = BufReader::new(out).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let parsed = parse_stream_json_line(&line);
-                    if parsed.output_path.is_some() || parsed.error_message.is_some() {
+                    if parsed.output_path.is_some()
+                        || parsed.error_message.is_some()
+                        || parsed.result_failed
+                    {
                         let _ = meta_tx
-                            .send((parsed.output_path, parsed.error_message))
+                            .send(StreamMetaUpdate {
+                                output_path: parsed.output_path,
+                                error_message: parsed.error_message,
+                                result_failed: parsed.result_failed,
+                            })
                             .await;
                     }
                     let _ = log_tx.send(line).await;
@@ -286,7 +319,13 @@ impl JobWorker {
                 let mut lines = BufReader::new(err_pipe).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if !line.trim().is_empty() {
-                        let _ = meta_tx.send((None, Some(line.clone()))).await;
+                        let _ = meta_tx
+                            .send(StreamMetaUpdate {
+                                output_path: None,
+                                error_message: Some(line.clone()),
+                                result_failed: false,
+                            })
+                            .await;
                     }
                     let _ = log_tx.send(format!("[stderr] {line}")).await;
                 }
@@ -341,13 +380,20 @@ impl JobWorker {
         }
 
         let mut reported_output_path: Option<String> = None;
+        let mut stream_result_error: Option<String> = None;
         let mut last_error: Option<String> = None;
-        while let Ok((out_p, err_m)) = meta_rx.try_recv() {
-            if out_p.is_some() {
-                reported_output_path = out_p;
+        while let Ok(update) = meta_rx.try_recv() {
+            if update.output_path.is_some() {
+                reported_output_path = update.output_path;
             }
-            if err_m.is_some() {
-                last_error = err_m;
+            if update.result_failed {
+                stream_result_error = update
+                    .error_message
+                    .clone()
+                    .or_else(|| Some("Event result melaporkan status ERROR".into()));
+            }
+            if update.error_message.is_some() {
+                last_error = update.error_message;
             }
         }
 
@@ -362,14 +408,14 @@ impl JobWorker {
         self.close_job_session(&session.id, &events_tx).await;
 
         if cancelled {
-            cleanup_partial_outputs(output_dir, &baseline_files, reported_output_path.as_deref());
+            cleanup_partial_outputs(&work_dir, &baseline_files, reported_output_path.as_deref());
             let _ = db::jobs::mark_cancelled(&self.db, &job_id).await;
             tracing::info!(job_id = %job_id, "Job dibatalkan");
             return false;
         }
 
         if shutting_down {
-            cleanup_partial_outputs(output_dir, &baseline_files, reported_output_path.as_deref());
+            cleanup_partial_outputs(&work_dir, &baseline_files, reported_output_path.as_deref());
             // Hormati max_attempts: hanya requeue jika belum habis, tanpa mengubah attempts.
             if job.attempts < job.max_attempts {
                 let _ = db::jobs::requeue_for_retry(
@@ -390,7 +436,7 @@ impl JobWorker {
         }
 
         if timed_out {
-            cleanup_partial_outputs(output_dir, &baseline_files, reported_output_path.as_deref());
+            cleanup_partial_outputs(&work_dir, &baseline_files, reported_output_path.as_deref());
             let msg = format!("Job melebihi batas waktu maksimum ({timeout_secs} detik)");
             return self.handle_failure(&job, &msg).await;
         }
@@ -398,8 +444,9 @@ impl JobWorker {
         let ctx = DetectionContext {
             exit_code,
             reported_output_path: reported_output_path.clone(),
+            stream_result_error,
             last_error,
-            output_dir: output_dir.clone(),
+            output_dir: work_dir.clone(),
             baseline_files: baseline_files.clone(),
             observed_text: None,
         };
@@ -417,7 +464,7 @@ impl JobWorker {
             }
             CompletionOutcome::Failed { reason } => {
                 cleanup_partial_outputs(
-                    output_dir,
+                    &work_dir,
                     &baseline_files,
                     reported_output_path.as_deref(),
                 );

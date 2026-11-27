@@ -3,7 +3,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use chrono::Utc;
 use sqlx::MySqlPool;
 use tokio::sync::broadcast;
 
@@ -15,6 +14,7 @@ use crate::{
         session::{LiveSession, SessionEvent},
         tmux,
     },
+    workspace::ProjectWorkspace,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,15 +29,17 @@ pub struct SessionManager {
     readonly_streams: Arc<RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
     db: MySqlPool,
     config: Arc<AppConfig>,
+    workspace: Arc<ProjectWorkspace>,
 }
 
 impl SessionManager {
-    pub fn new(db: MySqlPool, config: Arc<AppConfig>) -> Self {
+    pub fn new(db: MySqlPool, config: Arc<AppConfig>, workspace: Arc<ProjectWorkspace>) -> Self {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             readonly_streams: Arc::new(RwLock::new(HashMap::new())),
             db,
             config,
+            workspace,
         }
     }
 
@@ -51,6 +53,7 @@ impl SessionManager {
     pub async fn create_interactive_session(
         &self,
         name: Option<String>,
+        existing_project_id: Option<u64>,
     ) -> Result<SessionRecord, AppError> {
         let max_sessions = self.config.pty.max_active_sessions;
         if max_sessions > 0 && self.active_interactive_count() >= max_sessions {
@@ -59,19 +62,35 @@ impl SessionManager {
             )));
         }
 
-        let clean_name = name
+        let trimmed_name = name
             .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| format!("Sesi {}", Utc::now().format("%Y-%m-%d %H:%M:%S")));
+            .filter(|n| !n.is_empty());
 
-        if clean_name.len() > 255 {
-            return Err(AppError::BadRequest(
-                "Nama sesi maksimal 255 karakter".into(),
-            ));
+        if let Some(ref n) = trimmed_name {
+            if n.chars().count() > 255 {
+                return Err(AppError::BadRequest(
+                    "Nama sesi maksimal 255 karakter".into(),
+                ));
+            }
         }
 
+        // Alur wajib v2: alokasi project baru (DB -> folder project-N) atau pakai project yang sudah ada.
+        let (project, project_dir) = match existing_project_id {
+            Some(pid) => self.workspace.resolve_project_by_id(pid).await?,
+            None => self.workspace.allocate_new_project(trimmed_name.as_deref()).await?,
+        };
+
+        let clean_name = trimmed_name.unwrap_or_else(|| project.dir_name.clone());
+
         let use_tmux = self.config.agy.use_tmux && tmux::is_tmux_available();
-        let record = db::sessions::create(&self.db, &clean_name, "INTERACTIVE", None).await?;
+        let record = db::sessions::create(
+            &self.db,
+            &clean_name,
+            "INTERACTIVE",
+            None,
+            Some(project.id),
+        )
+        .await?;
 
         let tmux_name = if use_tmux {
             let tname = tmux::deterministic_tmux_name(&record.id);
@@ -89,6 +108,7 @@ impl SessionManager {
         let live = match LiveSession::spawn_interactive(
             record.id.clone(),
             tmux_name.clone(),
+            &project_dir,
             self.db.clone(),
             self.config.clone(),
             move |sid| {

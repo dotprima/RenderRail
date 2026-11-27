@@ -21,6 +21,8 @@ pub mod routes;
 pub mod state;
 #[cfg(feature = "ssr")]
 pub mod worker;
+#[cfg(feature = "ssr")]
+pub mod workspace;
 
 #[cfg(feature = "hydrate")]
 #[wasm_bindgen::prelude::wasm_bindgen]

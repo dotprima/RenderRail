@@ -34,7 +34,12 @@ pub async fn download_job_output(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| AppError::NotFound("Job belum memiliki file output".into()))?;
 
-    let safe_path = resolve_safe_output_path(&state.config.worker.output_dir, Path::new(raw_output))?;
+    let base_dir = match job.project_id {
+        Some(pid) => state.workspace.resolve_project_by_id(pid).await?.1,
+        None => state.config.worker.output_dir.clone(),
+    };
+
+    let safe_path = resolve_safe_output_path(&base_dir, Path::new(raw_output))?;
 
     let mut file = tokio::fs::File::open(&safe_path)
         .await

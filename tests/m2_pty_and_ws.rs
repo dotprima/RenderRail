@@ -16,7 +16,7 @@ use renderrail::{
     auth::{password, AuthService},
     config::{
         AgyConfig, AppConfig, AuthSecrets, CleanupConfig, DatabaseConfig, PtyConfig, ServerConfig,
-        WorkerConfig,
+        WorkerConfig, WorkspaceConfig,
     },
     db,
     protocol::{ClientWsMessage, ReplayAction, ReplayBuffer, ServerWsMessage, SessionMessageDto},
@@ -24,6 +24,7 @@ use renderrail::{
     routes,
     state::AppState,
     worker::JobWorker,
+    workspace::ProjectWorkspace,
 };
 
 fn dummy_cli_path() -> String {
@@ -52,6 +53,7 @@ fn test_db_url() -> String {
 
 async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
+    let ws_root = std::env::temp_dir().join(format!("rr_m2_ws_{}", uuid::Uuid::new_v4().simple()));
     let config = Arc::new(AppConfig {
         server: ServerConfig {
             allowed_origins: vec!["http://127.0.0.1:3000".into()],
@@ -64,10 +66,14 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
             url: test_db_url(),
             max_connections: 6,
         },
+        workspace: WorkspaceConfig {
+            root: ws_root.clone(),
+            ..WorkspaceConfig::default()
+        },
         agy: AgyConfig {
             binary: dummy_cli_path(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            interactive_args: Vec::new(),
+            default_args: Vec::new(),
             job_args: Vec::new(),
             use_tmux: false,
             close_timeout_secs: 2,
@@ -96,10 +102,16 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         .unwrap()
         .to_string();
     let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
-    let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
+    let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &ws_root).expect("workspace init"));
+    let sessions = Arc::new(SessionManager::new(
+        pool.clone(),
+        config.clone(),
+        workspace.clone(),
+    ));
     let worker = Arc::new(JobWorker::new(
         pool.clone(),
         config.clone(),
+        workspace.clone(),
         sessions.clone(),
         agy_health.clone(),
     ));
@@ -110,6 +122,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         db: pool,
         auth,
         agy_health,
+        workspace,
         sessions,
         worker,
     };
@@ -144,11 +157,20 @@ async fn spawn_ws_server(state: AppState) -> String {
     format!("ws://{addr}")
 }
 
-async fn cleanup_session(pool: &sqlx::MySqlPool, session_id: &str) {
+async fn cleanup_session(state: &AppState, session_id: &str) {
+    let pid = db::sessions::get_by_id(&state.db, session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.project_id);
     let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
         .bind(session_id)
-        .execute(pool)
+        .execute(&state.db)
         .await;
+    if let Some(id) = pid {
+        let _ = state.workspace.delete_project_safe(id).await;
+    }
+    let _ = std::fs::remove_dir_all(state.workspace.root());
 }
 
 fn decode_records_raw(rows: &[db::messages::SessionMessageRecord]) -> Vec<u8> {
@@ -182,7 +204,7 @@ async fn pty_persists_raw_bytes_without_ws_clients_and_monotonic_seq() {
     let (state, _) = setup_test_state(64).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-no-ws-test".into()))
+        .create_interactive_session(Some("m2-no-ws-test".into()), None)
         .await
         .expect("create session");
 
@@ -253,7 +275,7 @@ async fn pty_persists_raw_bytes_without_ws_clients_and_monotonic_seq() {
         assert!(row.payload.is_some(), "sesi interaktif menyimpan byte mentah di payload");
     }
 
-    cleanup_session(&state.db, &session.id).await;
+    cleanup_session(&state, &session.id).await;
 }
 
 #[tokio::test]
@@ -274,7 +296,7 @@ async fn history_pruning_caps_stored_bytes_and_preserves_monotonic_seq() {
 
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-prune-test".into()))
+        .create_interactive_session(Some("m2-prune-test".into()), None)
         .await
         .expect("create session");
     let live = state.sessions.get_live(&session.id).expect("live");
@@ -314,7 +336,7 @@ async fn history_pruning_caps_stored_bytes_and_preserves_monotonic_seq() {
         assert_eq!(w[1].seq, w[0].seq + 1);
     }
 
-    cleanup_session(&state.db, &session.id).await;
+    cleanup_session(&state, &session.id).await;
 }
 
 #[tokio::test]
@@ -322,7 +344,7 @@ async fn ws_rejects_unauthenticated_and_disallowed_origin() {
     let (state, cookie) = setup_test_state(64).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-ws-sec-test".into()))
+        .create_interactive_session(Some("m2-ws-sec-test".into()), None)
         .await
         .expect("create session");
     let base_ws = spawn_ws_server(state.clone()).await;
@@ -358,7 +380,7 @@ async fn ws_rejects_unauthenticated_and_disallowed_origin() {
     assert!(err.to_string().contains("403"), "expected 403, got {err}");
 
     state.sessions.close_session(&session.id).await.ok();
-    cleanup_session(&state.db, &session.id).await;
+    cleanup_session(&state, &session.id).await;
 }
 
 #[tokio::test]
@@ -366,7 +388,7 @@ async fn ws_resize_disconnect_and_reconnect_replay_without_duplicates() {
     let (state, cookie) = setup_test_state(64).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-ws-reconnect-test".into()))
+        .create_interactive_session(Some("m2-ws-reconnect-test".into()), None)
         .await
         .expect("create session");
     let base_ws = spawn_ws_server(state.clone()).await;
@@ -490,7 +512,7 @@ async fn ws_resize_disconnect_and_reconnect_replay_without_duplicates() {
     close_task.await.unwrap().expect("close ok");
     assert!(saw_closed, "WS klien harus menerima event closed saat sesi ditutup");
 
-    cleanup_session(&state.db, &session.id).await;
+    cleanup_session(&state, &session.id).await;
 }
 
 #[tokio::test]
@@ -498,7 +520,7 @@ async fn ws_lag_triggers_resync_without_killing_session() {
     let (state, cookie) = setup_test_state(32).await;
     let session = state
         .sessions
-        .create_interactive_session(Some("m2-ws-lag-test".into()))
+        .create_interactive_session(Some("m2-ws-lag-test".into()), None)
         .await
         .expect("create session");
     let base_ws = spawn_ws_server(state.clone()).await;
@@ -577,7 +599,7 @@ async fn ws_lag_triggers_resync_without_killing_session() {
     }
 
     state.sessions.close_session(&session.id).await.ok();
-    cleanup_session(&state.db, &session.id).await;
+    cleanup_session(&state, &session.id).await;
 }
 
 fn apply_server_msg(

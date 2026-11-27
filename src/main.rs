@@ -29,6 +29,7 @@ mod server {
         routes,
         state::AppState,
         worker::{cleanup, JobWorker},
+        workspace::ProjectWorkspace,
     };
 
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -65,12 +66,20 @@ mod server {
         let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
         let _ = agy_health.check_now().await;
 
-        let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
+        let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root)?);
+        let _ = workspace.reconcile_on_startup().await?;
+
+        let sessions = Arc::new(SessionManager::new(
+            pool.clone(),
+            config.clone(),
+            workspace.clone(),
+        ));
         sessions.recover_on_startup().await?;
 
         let worker = Arc::new(JobWorker::new(
             pool.clone(),
             config.clone(),
+            workspace.clone(),
             sessions.clone(),
             agy_health.clone(),
         ));
@@ -90,6 +99,7 @@ mod server {
             db: pool,
             auth,
             agy_health,
+            workspace,
             sessions: sessions.clone(),
             worker: worker.clone(),
         };

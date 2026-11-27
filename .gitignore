@@ -2,6 +2,7 @@
 /pkg
 /site
 /output
+/projects
 .env
 config.toml
 .cargo/config.toml

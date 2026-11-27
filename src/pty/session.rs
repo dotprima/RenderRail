@@ -61,11 +61,12 @@ impl LiveSession {
     pub async fn spawn_interactive(
         session_id: String,
         tmux_name: Option<String>,
+        working_dir: &Path,
         db: MySqlPool,
         config: Arc<AppConfig>,
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
-        let cmd = build_spawn_command(&config, tmux_name.as_deref());
+        let cmd = build_spawn_command(&config, tmux_name.as_deref(), working_dir);
         Self::spawn_with_command(session_id, tmux_name, cmd, db, config, on_closed).await
     }
 
@@ -326,14 +327,18 @@ impl Drop for LiveSession {
     }
 }
 
-fn build_spawn_command(config: &AppConfig, tmux_name: Option<&str>) -> CommandBuilder {
+fn build_spawn_command(
+    config: &AppConfig,
+    tmux_name: Option<&str>,
+    working_dir: &Path,
+) -> CommandBuilder {
     #[cfg(all(unix, feature = "tmux"))]
     if let Some(tname) = tmux_name {
         return tmux::build_new_session_command(
             tname,
             &config.agy.binary,
-            &config.agy.interactive_args,
-            &config.agy.working_dir,
+            &config.agy.default_args,
+            working_dir,
         );
     }
 
@@ -341,11 +346,11 @@ fn build_spawn_command(config: &AppConfig, tmux_name: Option<&str>) -> CommandBu
     let _ = tmux_name;
 
     let mut cmd = CommandBuilder::new(&config.agy.binary);
-    cmd.args(&config.agy.interactive_args);
+    cmd.args(&config.agy.default_args);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    if Path::new(&config.agy.working_dir).exists() {
-        cmd.cwd(&config.agy.working_dir);
+    if working_dir.exists() {
+        cmd.cwd(working_dir);
     }
     cmd
 }

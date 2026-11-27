@@ -815,6 +815,12 @@ a:hover {
     letter-spacing: 0.01em;
 }
 
+.badge-project {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+}
+
 /* Alerts, Empty States & Skeletons */
 .alert {
     padding: 11px 14px;
@@ -979,6 +985,85 @@ a:hover {
     gap: 10px;
     margin-bottom: 16px;
     padding: 14px 16px;
+}
+
+.create-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.1fr) auto;
+    align-items: end;
+    gap: 12px;
+    margin-bottom: 16px;
+    padding: 16px;
+}
+
+.create-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.create-submit {
+    min-width: 152px;
+}
+
+.job-meta-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.project-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.project-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 15px 16px;
+}
+
+.project-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+}
+
+.project-title-block {
+    min-width: 0;
+    flex: 1;
+}
+
+.project-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+}
+
+.project-inline-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.project-confirm-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger-text);
+    font-size: 13px;
 }
 
 .filter-bar {
@@ -1493,6 +1578,24 @@ a:hover {
     .create-bar {
         flex-direction: column;
         align-items: stretch;
+    }
+
+    .create-grid,
+    .job-meta-row {
+        grid-template-columns: 1fr;
+    }
+
+    .create-submit {
+        min-width: 0;
+    }
+
+    .project-card-head {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .project-inline-bar {
+        flex-wrap: wrap;
     }
 
     .session-card {

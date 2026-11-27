@@ -17,13 +17,14 @@ use renderrail::{
     auth::{password, AuthService},
     config::{
         AgyConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode, DatabaseConfig,
-        PtyConfig, ServerConfig, WorkerConfig,
+        PtyConfig, ServerConfig, WorkerConfig, WorkspaceConfig,
     },
     db,
     pty::SessionManager,
     routes,
     state::AppState,
     worker::JobWorker,
+    workspace::ProjectWorkspace,
 };
 
 static WORKER_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -65,10 +66,14 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
             url: test_db_url(),
             max_connections: 6,
         },
+        workspace: WorkspaceConfig {
+            root: output_dir.join("_projects"),
+            ..WorkspaceConfig::default()
+        },
         agy: AgyConfig {
             binary: dummy_cli_path(),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            interactive_args: Vec::new(),
+            default_args: Vec::new(),
             job_args: vec!["--output-format".into(), "stream-json".into()],
             use_tmux: false,
             close_timeout_secs: 2,
@@ -108,10 +113,17 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         .unwrap()
         .to_string();
     let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
-    let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
+    let workspace =
+        Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root).expect("ws"));
+    let sessions = Arc::new(SessionManager::new(
+        pool.clone(),
+        config.clone(),
+        workspace.clone(),
+    ));
     let worker = Arc::new(JobWorker::new(
         pool.clone(),
         config.clone(),
+        workspace.clone(),
         sessions.clone(),
         agy_health.clone(),
     ));
@@ -122,6 +134,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         db: pool,
         auth,
         agy_health,
+        workspace,
         sessions,
         worker,
     };
@@ -156,7 +169,7 @@ async fn worker_executes_job_streams_logs_and_verifies_output_file() {
 
     let target_file = out_dir.join("render_result.mp4");
     let prompt = format!("MAKE_FILE:{}", target_file.display());
-    let job = db::jobs::create(&state.db, &prompt, 2)
+    let job = db::jobs::create(&state.db, &prompt, 2, None, false)
         .await
         .expect("create job");
     state.worker.notify_new_job();
@@ -215,10 +228,11 @@ async fn worker_retries_transient_failure_and_handles_permanent_failure() {
     state.worker.start();
 
     let marker = tmp_dir.join("fail_once.marker");
-    let job_retry = db::jobs::create(&state.db, &format!("FAIL_ONCE:{}", marker.display()), 2)
-        .await
-        .expect("create retry job");
-    let job_fail = db::jobs::create(&state.db, "ALWAYS_FAIL", 2)
+    let job_retry =
+        db::jobs::create(&state.db, &format!("FAIL_ONCE:{}", marker.display()), 2, None, false)
+            .await
+            .expect("create retry job");
+    let job_fail = db::jobs::create(&state.db, "ALWAYS_FAIL", 2, None, false)
         .await
         .expect("create fail job");
     state.worker.notify_new_job();
@@ -282,7 +296,7 @@ async fn cancel_running_job_terminates_process() {
     let (state, _) = setup_m3_state(out_dir, false).await;
     state.worker.start();
 
-    let job = db::jobs::create(&state.db, "SLEEP_JOB:15000", 1)
+    let job = db::jobs::create(&state.db, "SLEEP_JOB:15000", 1, None, false)
         .await
         .expect("create sleep job");
     state.worker.notify_new_job();
@@ -335,7 +349,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
 
     let (state, cookie) = setup_m3_state(out_dir.clone(), false).await;
 
-    let ok_job = db::jobs::create(&state.db, "dl ok", 1).await.unwrap();
+    let ok_job = db::jobs::create(&state.db, "dl ok", 1, None, false).await.unwrap();
     sqlx::query("UPDATE jobs SET status = 'COMPLETED', output_path = ? WHERE id = ?")
         .bind(valid_file.to_string_lossy().as_ref())
         .bind(&ok_job.id)
@@ -343,7 +357,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
         .await
         .unwrap();
 
-    let evil_job = db::jobs::create(&state.db, "dl evil", 1).await.unwrap();
+    let evil_job = db::jobs::create(&state.db, "dl evil", 1, None, false).await.unwrap();
     sqlx::query("UPDATE jobs SET status = 'COMPLETED', output_path = ? WHERE id = ?")
         .bind(outside_file.to_string_lossy().as_ref())
         .bind(&evil_job.id)

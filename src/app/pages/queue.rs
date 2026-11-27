@@ -4,14 +4,18 @@ use leptos_router::components::A;
 use crate::{
     app::{
         components::{
-            badges::StatusBadge,
+            badges::{PermissionWarningBadge, StatusBadge},
             icons::IconRefresh,
             states::{AlertBanner, EmptyState, ListSkeleton},
         },
         layout::AppLayout,
     },
     protocol::JobDto,
-    server_fns::jobs::{cancel_job, create_job, list_jobs, retry_job},
+    server_fns::{
+        jobs::{cancel_job, create_job, list_jobs, retry_job},
+        projects::list_projects,
+        system::get_system_status,
+    },
 };
 
 #[component]
@@ -19,8 +23,13 @@ pub fn QueuePage() -> impl IntoView {
     let status_filter = RwSignal::new(String::from("ALL"));
     let refresh_tick = RwSignal::new(0u64);
     let prompt_input = RwSignal::new(String::new());
+    let name_input = RwSignal::new(String::new());
+    let selected_project = RwSignal::new(String::new());
     let max_attempts_input = RwSignal::new(String::from("3"));
     let action_error = RwSignal::new(Option::<String>::None);
+
+    let system_res = Resource::new(|| (), |_| get_system_status());
+    let projects_res = Resource::new(move || refresh_tick.get(), |_| list_projects());
 
     let jobs_res = Resource::new(
         move || (status_filter.get(), refresh_tick.get()),
@@ -66,11 +75,20 @@ pub fn QueuePage() -> impl IntoView {
         });
     }
 
-    let create_action = Action::new(move |(prompt, max_attempts): &(String, Option<u32>)| {
-        let prompt = prompt.clone();
-        let max_attempts = *max_attempts;
-        async move { create_job(prompt, max_attempts).await }
-    });
+    let create_action = Action::new(
+        move |(prompt, name, project_id, max_attempts): &(
+            String,
+            Option<String>,
+            Option<u64>,
+            Option<u32>,
+        )| {
+            let prompt = prompt.clone();
+            let name = name.clone();
+            let project_id = *project_id;
+            let max_attempts = *max_attempts;
+            async move { create_job(prompt, name, project_id, max_attempts, None).await }
+        },
+    );
 
     let cancel_action = Action::new(move |id: &String| {
         let id = id.clone();
@@ -88,6 +106,8 @@ pub fn QueuePage() -> impl IntoView {
                 Ok(_) => {
                     action_error.set(None);
                     prompt_input.set(String::new());
+                    name_input.set(String::new());
+                    selected_project.set(String::new());
                     refresh_tick.update(|v| *v += 1);
                 }
                 Err(err) => action_error.set(Some(clean_error(&err))),
@@ -125,8 +145,13 @@ pub fn QueuePage() -> impl IntoView {
         if prompt.is_empty() {
             return;
         }
+        let name = {
+            let n = name_input.get().trim().to_string();
+            if n.is_empty() { None } else { Some(n) }
+        };
+        let project_id = selected_project.get().trim().parse::<u64>().ok();
         let max_att = max_attempts_input.get().trim().parse::<u32>().ok();
-        create_action.dispatch((prompt, max_att));
+        create_action.dispatch((prompt, name, project_id, max_att));
     };
 
     view! {
@@ -135,9 +160,17 @@ pub fn QueuePage() -> impl IntoView {
                 <div>
                     <h1 class="page-title">"Antrean Job"</h1>
                     <p class="page-subtitle">
-                        "Setiap job dijalankan sebagai proses agy headless tersendiri secara berurutan."
+                        "Setiap job dijalankan sebagai proses agy headless di folder project-N masing-masing."
                     </p>
                 </div>
+                <Suspense fallback=|| ()>
+                    {move || match system_res.get() {
+                        Some(Ok(st)) if st.full_permission_mode => view! {
+                            <PermissionWarningBadge/>
+                        }.into_any(),
+                        _ => ().into_any(),
+                    }}
+                </Suspense>
             </div>
 
             {move || action_error.get().map(|msg| view! {
@@ -145,6 +178,46 @@ pub fn QueuePage() -> impl IntoView {
             })}
 
             <form class="card job-form" on:submit=on_submit>
+                <div class="job-meta-row">
+                    <div class="form-group">
+                        <label class="form-label" for="job-name">"Nama Project (opsional)"</label>
+                        <input
+                            id="job-name"
+                            type="text"
+                            class="input"
+                            placeholder="Kosong = project-N"
+                            prop:value=move || name_input.get()
+                            on:input=move |ev| name_input.set(event_target_value(&ev))
+                            maxlength="255"
+                        />
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="job-project">"Workspace Project"</label>
+                        <select
+                            id="job-project"
+                            class="select"
+                            prop:value=move || selected_project.get()
+                            on:change=move |ev| selected_project.set(event_target_value(&ev))
+                        >
+                            <option value="">"Project baru (default)"</option>
+                            <Suspense fallback=|| ()>
+                                {move || match projects_res.get() {
+                                    Some(Ok(list)) => list.into_iter().filter(|p| !p.dir_missing).map(|p| {
+                                        let val = p.id.to_string();
+                                        let label = if p.name == p.dir_name {
+                                            p.dir_name
+                                        } else {
+                                            format!("{} ({})", p.name, p.dir_name)
+                                        };
+                                        view! { <option value=val>{label}</option> }
+                                    }).collect_view().into_any(),
+                                    _ => ().into_any(),
+                                }}
+                            </Suspense>
+                        </select>
+                    </div>
+                </div>
+
                 <div class="form-group">
                     <label class="form-label" for="job-prompt">"Prompt Video / Workflow"</label>
                     <textarea
@@ -234,7 +307,7 @@ fn render_job_card(
     let status_val = job.status.clone();
     let can_cancel = matches!(job.status.as_str(), "PENDING" | "PROCESSING");
     let can_retry = matches!(job.status.as_str(), "FAILED" | "CANCELLED");
-    let can_download = job.status == "COMPLETED" && job.has_output;
+    let can_download = job.status == "COMPLETED" && job.has_output && job.project_id.is_some();
 
     let duration_label = job.duration_secs.map(format_duration);
     let download_href = format!("/api/jobs/{}/download", job.id);
@@ -248,11 +321,23 @@ fn render_job_card(
     let retry_id = job.id.clone();
     let log_href = job.session_id.as_ref().map(|sid| format!("/sessions/{sid}"));
 
+    let project_badge = match (&job.project_id, &job.project_dir_name) {
+        (Some(_), Some(dir)) => view! {
+            <span class="badge badge-project">{dir.clone()}</span>
+        }
+        .into_any(),
+        _ => view! {
+            <span class="badge badge-muted">"project dihapus"</span>
+        }
+        .into_any(),
+    };
+
     view! {
         <article class="card job-card">
             <div class="job-card-top">
                 <div class="job-badges">
                     <StatusBadge status=Signal::derive(move || status_val.clone())/>
+                    {project_badge}
                     <span class="badge badge-kind tabular">
                         {format!("Percobaan {}/{}", job.attempts, job.max_attempts)}
                     </span>

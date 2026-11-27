@@ -9,30 +9,59 @@ use crate::error::AppError;
 pub struct JobRecord {
     pub id: String,
     pub session_id: Option<String>,
+    pub project_id: Option<u64>,
+    pub project_name: Option<String>,
+    pub project_dir_name: Option<String>,
     pub prompt: String,
     pub status: String,
     pub attempts: u32,
     pub max_attempts: u32,
     pub output_path: Option<String>,
+    pub auto_pin_output: bool,
     pub error: Option<String>,
     pub created_at: NaiveDateTime,
     pub started_at: Option<NaiveDateTime>,
     pub finished_at: Option<NaiveDateTime>,
 }
 
+const JOB_SELECT: &str = "
+    SELECT
+        j.id,
+        j.session_id,
+        j.project_id,
+        p.name AS project_name,
+        p.dir_name AS project_dir_name,
+        j.prompt,
+        j.status,
+        j.attempts,
+        j.max_attempts,
+        j.output_path,
+        j.auto_pin_output,
+        j.error,
+        j.created_at,
+        j.started_at,
+        j.finished_at
+    FROM jobs j
+    LEFT JOIN projects p ON p.id = j.project_id
+";
+
 pub async fn create(
     pool: &MySqlPool,
     prompt: &str,
     max_attempts: u32,
+    project_id: Option<u64>,
+    auto_pin_output: bool,
 ) -> Result<JobRecord, AppError> {
     let id = Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO jobs (id, prompt, status, attempts, max_attempts)
-         VALUES (?, ?, 'PENDING', 0, ?)",
+        "INSERT INTO jobs (id, project_id, prompt, status, attempts, max_attempts, auto_pin_output)
+         VALUES (?, ?, ?, 'PENDING', 0, ?, ?)",
     )
     .bind(&id)
+    .bind(project_id)
     .bind(prompt)
     .bind(max_attempts)
+    .bind(auto_pin_output)
     .execute(pool)
     .await?;
 
@@ -42,15 +71,11 @@ pub async fn create(
 }
 
 pub async fn get_by_id(pool: &MySqlPool, id: &str) -> Result<Option<JobRecord>, AppError> {
-    let row = sqlx::query_as::<_, JobRecord>(
-        "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
-                created_at, started_at, finished_at
-         FROM jobs
-         WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+    let sql = format!("{JOB_SELECT} WHERE j.id = ?");
+    let row = sqlx::query_as::<_, JobRecord>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
     Ok(row)
 }
 
@@ -60,38 +85,26 @@ pub async fn list(
     limit: i64,
 ) -> Result<Vec<JobRecord>, AppError> {
     let rows = if let Some(status) = status_filter {
-        sqlx::query_as::<_, JobRecord>(
-            "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
-                    created_at, started_at, finished_at
-             FROM jobs
-             WHERE status = ?
-             ORDER BY created_at DESC
-             LIMIT ?",
-        )
-        .bind(status)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?
+        let sql = format!("{JOB_SELECT} WHERE j.status = ? ORDER BY j.created_at DESC LIMIT ?");
+        sqlx::query_as::<_, JobRecord>(&sql)
+            .bind(status)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
     } else {
-        sqlx::query_as::<_, JobRecord>(
-            "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
-                    created_at, started_at, finished_at
-             FROM jobs
-             ORDER BY created_at DESC
-             LIMIT ?",
-        )
-        .bind(limit)
-        .fetch_all(pool)
-        .await?
+        let sql = format!("{JOB_SELECT} ORDER BY j.created_at DESC LIMIT ?");
+        sqlx::query_as::<_, JobRecord>(&sql)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
     };
     Ok(rows)
 }
 
 pub async fn claim_next_pending(pool: &MySqlPool) -> Result<Option<JobRecord>, AppError> {
     let mut tx = pool.begin().await?;
-    let next = sqlx::query_as::<_, JobRecord>(
-        "SELECT id, session_id, prompt, status, attempts, max_attempts, output_path, error,
-                created_at, started_at, finished_at
+    let next_id: Option<String> = sqlx::query_scalar(
+        "SELECT id
          FROM jobs
          WHERE status = 'PENDING'
          ORDER BY created_at ASC
@@ -101,7 +114,7 @@ pub async fn claim_next_pending(pool: &MySqlPool) -> Result<Option<JobRecord>, A
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some(mut job) = next else {
+    let Some(job_id) = next_id else {
         tx.commit().await?;
         return Ok(None);
     };
@@ -115,15 +128,13 @@ pub async fn claim_next_pending(pool: &MySqlPool) -> Result<Option<JobRecord>, A
              error = NULL
          WHERE id = ?",
     )
-    .bind(&job.id)
+    .bind(&job_id)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
 
-    job.status = "PROCESSING".to_string();
-    job.attempts += 1;
-    Ok(Some(job))
+    get_by_id(pool, &job_id).await
 }
 
 pub async fn attach_session(

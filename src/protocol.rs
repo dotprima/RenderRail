@@ -6,6 +6,23 @@ pub struct SystemStatusDto {
     pub agy_skipped: bool,
     pub agy_message: Option<String>,
     pub tmux_available: bool,
+    pub full_permission_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDto {
+    pub id: u64,
+    pub dir_name: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub file_count: u64,
+    pub last_modified: Option<String>,
+    pub created_at: String,
+    pub session_count: i64,
+    pub job_count: i64,
+    pub active_session_count: i64,
+    pub active_job_count: i64,
+    pub dir_missing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +31,10 @@ pub struct SessionDto {
     pub name: String,
     pub kind: String,
     pub status: String,
+    pub project_id: Option<u64>,
+    pub project_name: Option<String>,
+    pub project_dir_name: Option<String>,
+    pub full_permission_mode: bool,
     pub created_at: String,
     pub closed_at: Option<String>,
 }
@@ -22,12 +43,17 @@ pub struct SessionDto {
 pub struct JobDto {
     pub id: String,
     pub session_id: Option<String>,
+    pub project_id: Option<u64>,
+    pub project_name: Option<String>,
+    pub project_dir_name: Option<String>,
     pub prompt: String,
     pub status: String,
     pub attempts: u32,
     pub max_attempts: u32,
     pub has_output: bool,
     pub output_filename: Option<String>,
+    pub auto_pin_output: bool,
+    pub full_permission_mode: bool,
     pub error: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,

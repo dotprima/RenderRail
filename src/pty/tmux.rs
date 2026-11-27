@@ -246,4 +246,78 @@ mod tests {
         let _ = t2.join();
         assert!(!has_session(&name), "kill_session harus menghentikan sesi tmux");
     }
+
+    #[cfg(all(unix, feature = "tmux"))]
+    #[test]
+    fn real_tmux_sets_working_directory_with_dash_c() {
+        use std::{
+            fs,
+            io::Read,
+            time::{Duration, Instant},
+        };
+
+        use portable_pty::{native_pty_system, PtySize};
+
+        if !is_tmux_available() {
+            return;
+        }
+
+        let target_dir = std::env::temp_dir().join(format!(
+            "renderrail-tmux-cwd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&target_dir).unwrap();
+        let canon = fs::canonicalize(&target_dir).unwrap();
+
+        let name = format!("renderrail-cwd-{}", uuid::Uuid::new_v4().simple());
+        let pty_sys = native_pty_system();
+        let pair = pty_sys
+            .openpty(PtySize {
+                rows: 24,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+
+        // Jalankan `pwd` lewat tmux -c <project_dir> dan verifikasi outputnya sama dengan target_dir.
+        let cmd = build_new_session_command(
+            &name,
+            "/bin/sh",
+            &["-c".to_string(), "pwd; sleep 1".to_string()],
+            &canon,
+        );
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn tmux cwd");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("reader");
+        let mut collected = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let expected = canon.to_string_lossy().into_owned();
+        let mut buf = [0u8; 2048];
+        while Instant::now() < deadline {
+            if let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                collected.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&collected).contains(&expected) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        kill_session(&name);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&target_dir);
+
+        let text = String::from_utf8_lossy(&collected);
+        assert!(
+            text.contains(&expected),
+            "tmux -c harus menjalankan proses di cwd {expected}, output: {text:?}"
+        );
+    }
 }

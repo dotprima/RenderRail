@@ -3,7 +3,7 @@ use leptos::prelude::*;
 use crate::protocol::JobDto;
 
 #[cfg(feature = "ssr")]
-fn to_job_dto(row: crate::db::jobs::JobRecord) -> JobDto {
+fn to_job_dto(row: crate::db::jobs::JobRecord, full_permission_mode: bool) -> JobDto {
     use std::path::Path;
 
     let duration_secs = match (row.started_at, row.finished_at) {
@@ -25,6 +25,9 @@ fn to_job_dto(row: crate::db::jobs::JobRecord) -> JobDto {
     JobDto {
         id: row.id,
         session_id: row.session_id,
+        project_id: row.project_id,
+        project_name: row.project_name,
+        project_dir_name: row.project_dir_name,
         prompt: row.prompt,
         status: row.status,
         attempts: row.attempts,
@@ -35,6 +38,8 @@ fn to_job_dto(row: crate::db::jobs::JobRecord) -> JobDto {
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false),
         output_filename,
+        auto_pin_output: row.auto_pin_output,
+        full_permission_mode,
         error: row.error,
         created_at: row.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
         started_at: row
@@ -71,13 +76,17 @@ pub async fn list_jobs(status_filter: Option<String>) -> Result<Vec<JobDto>, Ser
         .await
         .map_err(|e| e.into_server_fn_error())?;
 
-    Ok(rows.into_iter().map(to_job_dto).collect())
+    let full_perm = state.config.agy.has_full_permission_flag();
+    Ok(rows.into_iter().map(|r| to_job_dto(r, full_perm)).collect())
 }
 
 #[server(CreateJob, "/api")]
 pub async fn create_job(
     prompt: String,
+    name: Option<String>,
+    project_id: Option<u64>,
     max_attempts: Option<u32>,
+    auto_pin_output: Option<bool>,
 ) -> Result<JobDto, ServerFnError> {
     use axum::http::HeaderMap;
 
@@ -106,16 +115,37 @@ pub async fn create_job(
         .into_server_fn_error());
     }
 
+    // Job baru wajib memiliki project_id: alokasi project-N baru atau pakai project yang sudah ada.
+    let (project, _dir) = match project_id {
+        Some(pid) => state
+            .workspace
+            .resolve_project_by_id(pid)
+            .await
+            .map_err(|e| e.into_server_fn_error())?,
+        None => state
+            .workspace
+            .allocate_new_project(name.as_deref())
+            .await
+            .map_err(|e| e.into_server_fn_error())?,
+    };
+
     let attempts = max_attempts
         .unwrap_or(state.config.worker.default_max_attempts)
         .clamp(1, 10);
 
-    let record = db::jobs::create(&state.db, trimmed, attempts)
-        .await
-        .map_err(|e| e.into_server_fn_error())?;
+    let record = db::jobs::create(
+        &state.db,
+        trimmed,
+        attempts,
+        Some(project.id),
+        auto_pin_output.unwrap_or(false),
+    )
+    .await
+    .map_err(|e| e.into_server_fn_error())?;
     state.worker.notify_new_job();
 
-    Ok(to_job_dto(record))
+    let full_perm = state.config.agy.has_full_permission_flag();
+    Ok(to_job_dto(record, full_perm))
 }
 
 #[server(CancelJob, "/api")]

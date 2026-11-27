@@ -252,7 +252,7 @@ mod tests {
     use super::*;
     use crate::config::{
         AgyConfig, AuthSecrets, CleanupConfig, DatabaseConfig, PtyConfig, ServerConfig,
-        WorkerConfig,
+        WorkerConfig, WorkspaceConfig,
     };
 
     fn test_service(plain_password: &str) -> AuthService {
@@ -269,6 +269,7 @@ mod tests {
                 ..ServerConfig::default()
             },
             database: DatabaseConfig::default(),
+            workspace: WorkspaceConfig::default(),
             agy: AgyConfig::default(),
             worker: WorkerConfig::default(),
             pty: PtyConfig::default(),
