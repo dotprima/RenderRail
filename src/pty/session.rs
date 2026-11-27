@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use sqlx::MySqlPool;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
     config::AppConfig,
@@ -55,6 +55,7 @@ pub struct LiveSession {
     events_tx: broadcast::Sender<SessionEvent>,
     closed: Arc<AtomicBool>,
     detaching: Arc<AtomicBool>,
+    cleanup_done_rx: watch::Receiver<bool>,
 }
 
 impl LiveSession {
@@ -95,17 +96,27 @@ impl LiveSession {
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
         let cmd = build_spawn_command(binary, args, tmux_name.as_deref(), working_dir);
-        Self::spawn_with_command(
+        let live = Self::spawn_with_command(
             session_id,
             "INTERACTIVE".to_string(),
-            tmux_name,
+            tmux_name.clone(),
             cmd,
             initial_marker,
             db,
             config,
             move |sid, _exit_code| on_closed(sid),
         )
-        .await
+        .await?;
+
+        #[cfg(all(unix, feature = "tmux"))]
+        if let Some(tname) = tmux_name {
+            let _ = tokio::task::spawn_blocking(move || {
+                tmux::wait_until_session_ready(&tname, Duration::from_secs(2))
+            })
+            .await;
+        }
+
+        Ok(live)
     }
 
     pub async fn spawn_install(
@@ -229,6 +240,7 @@ impl LiveSession {
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(128);
         let (actor_done_tx, actor_done_rx) = oneshot::channel::<Option<i32>>();
+        let (cleanup_done_tx, cleanup_done_rx) = watch::channel(false);
         let closed = Arc::new(AtomicBool::new(false));
         let detaching = Arc::new(AtomicBool::new(false));
 
@@ -296,6 +308,7 @@ impl LiveSession {
             }
 
             on_closed(sid_cleanup, exit_code);
+            let _ = cleanup_done_tx.send(true);
         });
 
         Ok(Arc::new(Self {
@@ -307,6 +320,7 @@ impl LiveSession {
             events_tx,
             closed,
             detaching,
+            cleanup_done_rx,
         }))
     }
 
@@ -358,25 +372,18 @@ impl LiveSession {
     }
 
     /// Penutupan eksplisit oleh user: menghentikan proses/sesi tmux, memperbarui DB ke CLOSED,
-    /// dan memastikan batcher menyelesaikan flush terakhir.
+    /// dan memastikan batcher menyelesaikan flush terakhir sebelum kembali ke pemanggil.
     pub async fn close(&self) {
-        if self.is_closed() {
-            return;
-        }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.cmd_tx.send(SessionCommand::Close(done_tx)).await.is_ok() {
-            let _ = done_rx.await;
-        }
-        let mut sub = self.events_tx.subscribe();
         if !self.is_closed() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    match sub.recv().await {
-                        Ok(SessionEvent::Closed { .. })
-                        | Err(broadcast::error::RecvError::Closed) => break,
-                        _ => {}
-                    }
-                }
+            let (done_tx, done_rx) = oneshot::channel();
+            if self.cmd_tx.send(SessionCommand::Close(done_tx)).await.is_ok() {
+                let _ = done_rx.await;
+            }
+        }
+        let mut rx = self.cleanup_done_rx.clone();
+        if !*rx.borrow() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                let _ = rx.wait_for(|done| *done).await;
             })
             .await;
         }

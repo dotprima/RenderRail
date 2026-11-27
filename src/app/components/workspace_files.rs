@@ -11,11 +11,12 @@ use crate::{
     server_fns::drive::{list_project_pinned_paths, pin_drive_item, unpin_drive_item_by_path},
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct ContextMenuState {
     entry: FileEntryDto,
     x: i32,
     y: i32,
+    opened_at_ms: f64,
 }
 
 #[cfg(feature = "hydrate")]
@@ -373,10 +374,15 @@ pub fn WorkspaceFilesPanel(
 
     let on_context_entry = Callback::new(move |(entry, x, y): (FileEntryDto, i32, i32)| {
         let (clamped_x, clamped_y) = clamp_menu_pos(x, y);
+        #[cfg(feature = "hydrate")]
+        let now_ms = js_sys::Date::now();
+        #[cfg(not(feature = "hydrate"))]
+        let now_ms = 0.0;
         ctx_menu.set(Some(ContextMenuState {
             entry,
             x: clamped_x,
             y: clamped_y,
+            opened_at_ms: now_ms,
         }));
     });
 
@@ -432,10 +438,22 @@ pub fn WorkspaceFilesPanel(
                 let dl_name = menu.entry.name.clone();
                 let style = format!("left: {}px; top: {}px;", menu.x, menu.y);
 
+                let opened_at_ms = menu.opened_at_ms;
                 view! {
                     <div
                         class="ctx-backdrop"
-                        on:click=move |_| ctx_menu.set(None)
+                        on:click=move |_| {
+                            #[cfg(feature = "hydrate")]
+                            {
+                                // Abaikan synthetic click yang muncul sesaat setelah jari diangkat dari long-press.
+                                if js_sys::Date::now() - opened_at_ms < 350.0 {
+                                    return;
+                                }
+                            }
+                            #[cfg(not(feature = "hydrate"))]
+                            let _ = opened_at_ms;
+                            ctx_menu.set(None);
+                        }
                         on:contextmenu=move |ev: leptos::ev::MouseEvent| {
                             ev.prevent_default();
                             ctx_menu.set(None);
@@ -520,6 +538,7 @@ pub fn WorkspaceFilesPanel(
             })}
         </div>
     }
+    .into_any()
 }
 
 fn clamp_menu_pos(x: i32, y: i32) -> (i32, i32) {

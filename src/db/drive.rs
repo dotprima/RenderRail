@@ -5,7 +5,7 @@ use sqlx::MySqlPool;
 
 use crate::{error::AppError, workspace::MAX_REL_PATH_CHARS};
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub struct DriveItemRecord {
     pub id: u64,
     pub project_id: u64,
@@ -15,6 +15,40 @@ pub struct DriveItemRecord {
     pub is_dir: bool,
     pub label: Option<String>,
     pub created_at: NaiveDateTime,
+}
+
+/// Kolom `drive_items.rel_path` memakai kolasi `utf8mb4_bin` (case-sensitive) sehingga MySQL 8
+/// menandainya sebagai `VARBINARY` di wire protocol. Decode via `Vec<u8>` bekerja konsisten di
+/// MySQL 8 dan MariaDB 10.11 tanpa mengubah kolasi case-sensitive di skema.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct DriveItemRawRow {
+    id: u64,
+    project_id: u64,
+    project_name: String,
+    project_dir_name: String,
+    rel_path: Vec<u8>,
+    is_dir: bool,
+    label: Option<String>,
+    created_at: NaiveDateTime,
+}
+
+impl From<DriveItemRawRow> for DriveItemRecord {
+    fn from(raw: DriveItemRawRow) -> Self {
+        Self {
+            id: raw.id,
+            project_id: raw.project_id,
+            project_name: raw.project_name,
+            project_dir_name: raw.project_dir_name,
+            rel_path: decode_utf8_bytes(raw.rel_path),
+            is_dir: raw.is_dir,
+            label: raw.label,
+            created_at: raw.created_at,
+        }
+    }
+}
+
+fn decode_utf8_bytes(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 const SELECT_DRIVE: &str = "
@@ -33,32 +67,32 @@ const SELECT_DRIVE: &str = "
 
 pub async fn list_all(pool: &MySqlPool) -> Result<Vec<DriveItemRecord>, AppError> {
     let sql = format!("{SELECT_DRIVE} ORDER BY d.project_id DESC, d.created_at DESC, d.id DESC");
-    let rows = sqlx::query_as::<_, DriveItemRecord>(&sql)
+    let rows = sqlx::query_as::<_, DriveItemRawRow>(&sql)
         .fetch_all(pool)
         .await?;
-    Ok(rows)
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 pub async fn list_paths_for_project(
     pool: &MySqlPool,
     project_id: u64,
 ) -> Result<Vec<String>, AppError> {
-    let rows = sqlx::query_scalar::<_, String>(
+    let rows = sqlx::query_scalar::<_, Vec<u8>>(
         "SELECT rel_path FROM drive_items WHERE project_id = ? ORDER BY rel_path ASC",
     )
     .bind(project_id)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+    Ok(rows.into_iter().map(decode_utf8_bytes).collect())
 }
 
 pub async fn get_by_id(pool: &MySqlPool, id: u64) -> Result<Option<DriveItemRecord>, AppError> {
     let sql = format!("{SELECT_DRIVE} WHERE d.id = ?");
-    let row = sqlx::query_as::<_, DriveItemRecord>(&sql)
+    let row = sqlx::query_as::<_, DriveItemRawRow>(&sql)
         .bind(id)
         .fetch_optional(pool)
         .await?;
-    Ok(row)
+    Ok(row.map(Into::into))
 }
 
 pub async fn get_by_project_and_path(
@@ -67,12 +101,12 @@ pub async fn get_by_project_and_path(
     rel_path: &str,
 ) -> Result<Option<DriveItemRecord>, AppError> {
     let sql = format!("{SELECT_DRIVE} WHERE d.project_id = ? AND d.rel_path = ?");
-    let row = sqlx::query_as::<_, DriveItemRecord>(&sql)
+    let row = sqlx::query_as::<_, DriveItemRawRow>(&sql)
         .bind(project_id)
         .bind(rel_path)
         .fetch_optional(pool)
         .await?;
-    Ok(row)
+    Ok(row.map(Into::into))
 }
 
 /// Menyimpan pin secara idempoten (`INSERT IGNORE`) berdasarkan kunci unik `(project_id, rel_path)`.
@@ -138,7 +172,7 @@ pub async fn apply_rename(
     let mut tx = pool.begin().await?;
     let escaped_prefix = format!("{}/%", escape_like_pattern(old_rel_path));
 
-    let rows = sqlx::query_as::<_, (u64, String)>(
+    let rows = sqlx::query_as::<_, (u64, Vec<u8>)>(
         "SELECT id, rel_path FROM drive_items
          WHERE project_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\\\')
          ORDER BY CHAR_LENGTH(rel_path) ASC
@@ -158,7 +192,8 @@ pub async fn apply_rename(
     let old_with_slash = format!("{old_rel_path}/");
     let mut updated = 0u64;
 
-    for (id, current_path) in rows {
+    for (id, current_raw) in rows {
+        let current_path = decode_utf8_bytes(current_raw);
         let next_path = if current_path == old_rel_path {
             new_rel_path.to_string()
         } else if let Some(suffix) = current_path.strip_prefix(&old_with_slash) {

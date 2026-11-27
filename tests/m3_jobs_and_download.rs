@@ -356,21 +356,27 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
 
     let (state, cookie) = setup_m3_state(out_dir.clone(), false).await;
 
-    let ok_job = db::jobs::create(&state.db, "dl ok", 1, None, false).await.unwrap();
-    sqlx::query("UPDATE jobs SET status = 'COMPLETED', output_path = ? WHERE id = ?")
-        .bind(valid_file.to_string_lossy().as_ref())
-        .bind(&ok_job.id)
-        .execute(&state.db)
-        .await
-        .unwrap();
+    let ok_job_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, prompt, status, attempts, max_attempts, output_path, auto_pin_output)
+         VALUES (?, 'dl ok', 'COMPLETED', 1, 1, ?, 0)",
+    )
+    .bind(&ok_job_id)
+    .bind(valid_file.to_string_lossy().as_ref())
+    .execute(&state.db)
+    .await
+    .unwrap();
 
-    let evil_job = db::jobs::create(&state.db, "dl evil", 1, None, false).await.unwrap();
-    sqlx::query("UPDATE jobs SET status = 'COMPLETED', output_path = ? WHERE id = ?")
-        .bind(outside_file.to_string_lossy().as_ref())
-        .bind(&evil_job.id)
-        .execute(&state.db)
-        .await
-        .unwrap();
+    let evil_job_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, prompt, status, attempts, max_attempts, output_path, auto_pin_output)
+         VALUES (?, 'dl evil', 'COMPLETED', 1, 1, ?, 0)",
+    )
+    .bind(&evil_job_id)
+    .bind(outside_file.to_string_lossy().as_ref())
+    .execute(&state.db)
+    .await
+    .unwrap();
 
     let app = Router::new()
         .route(
@@ -384,7 +390,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/jobs/{}/download", ok_job.id))
+                .uri(format!("/api/jobs/{ok_job_id}/download"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -397,7 +403,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/jobs/{}/download", ok_job.id))
+                .uri(format!("/api/jobs/{ok_job_id}/download"))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
@@ -425,7 +431,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/jobs/{}/download", ok_job.id))
+                .uri(format!("/api/jobs/{ok_job_id}/download"))
                 .header(header::COOKIE, &cookie)
                 .header(header::RANGE, "bytes=0-9")
                 .body(Body::empty())
@@ -448,7 +454,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/jobs/{}/download", ok_job.id))
+                .uri(format!("/api/jobs/{ok_job_id}/download"))
                 .header(header::COOKIE, &cookie)
                 .header(header::RANGE, "bytes=999-1000")
                 .body(Body::empty())
@@ -462,7 +468,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
     let resp = app
         .oneshot(
             Request::builder()
-                .uri(format!("/api/jobs/{}/download", evil_job.id))
+                .uri(format!("/api/jobs/{evil_job_id}/download"))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap(),
@@ -471,7 +477,7 @@ async fn download_endpoint_supports_range_and_blocks_path_traversal() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    cleanup_job_and_session(&state.db, &ok_job.id).await;
-    cleanup_job_and_session(&state.db, &evil_job.id).await;
+    cleanup_job_and_session(&state.db, &ok_job_id).await;
+    cleanup_job_and_session(&state.db, &evil_job_id).await;
     let _ = fs::remove_dir_all(&tmp_dir);
 }

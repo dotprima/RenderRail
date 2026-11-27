@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod ansi;
 pub mod app;
 pub mod protocol;

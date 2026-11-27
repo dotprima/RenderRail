@@ -299,9 +299,16 @@ fn render_entry_row(
                     #[cfg(not(feature = "hydrate"))]
                     let _ = ev;
                 }
-                on:touchend=move |_| {
+                on:touchend=move |ev: leptos::ev::TouchEvent| {
                     #[cfg(feature = "hydrate")]
-                    cancel_long_press();
+                    {
+                        cancel_long_press();
+                        if long_press_fired.get_value() {
+                            ev.prevent_default();
+                        }
+                    }
+                    #[cfg(not(feature = "hydrate"))]
+                    let _ = ev;
                 }
                 on:touchcancel=move |_| {
                     #[cfg(feature = "hydrate")]

@@ -357,3 +357,120 @@ async fn resume_guards_deleted_project_install_session_and_active_limit() {
     let _ = state.workspace.delete_project_safe(p2).await;
     let _ = fs::remove_dir_all(state.workspace.root());
 }
+
+#[cfg(all(unix, feature = "tmux"))]
+#[tokio::test]
+async fn tmux_startup_reattach_and_resume_reattaches_live_tmux_session() {
+    use renderrail::pty::tmux;
+
+    assert!(
+        tmux::is_tmux_available(),
+        "tmux harus terpasang untuk menguji fitur tmux di Linux/WSL"
+    );
+
+    let mut state = setup_resume_state(5, vec!["-c".into()]).await;
+    let mut cfg = (*state.config).clone();
+    cfg.agy.use_tmux = true;
+    let cfg = Arc::new(cfg);
+    let sessions = Arc::new(SessionManager::new(
+        state.db.clone(),
+        cfg.clone(),
+        state.workspace.clone(),
+    ));
+    state.config = cfg.clone();
+    state.sessions = sessions.clone();
+
+    let sess = state
+        .sessions
+        .create_interactive_session(Some("tmux-reattach-resume".into()), None)
+        .await
+        .expect("create tmux session");
+    let pid = sess.project_id.unwrap();
+    let tname = sess.tmux_name.clone().expect("tmux_name harus terisi");
+    assert!(tmux::has_session(&tname), "sesi tmux harus hidup");
+
+    // 1. Simulasikan server restart: graceful shutdown detach tanpa mematikan tmux & status tetap OPEN.
+    state.sessions.shutdown_graceful().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        tmux::has_session(&tname),
+        "sesi tmux harus tetap hidup setelah shutdown_graceful"
+    );
+    let after_detach = db::sessions::get_by_id(&state.db, &sess.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_detach.status, "OPEN");
+
+    // 2. Startup recovery pada SessionManager baru harus reattach ke sesi tmux yang sama.
+    let mgr_restarted = Arc::new(SessionManager::new(
+        state.db.clone(),
+        cfg.clone(),
+        state.workspace.clone(),
+    ));
+    let report = mgr_restarted
+        .recover_on_startup()
+        .await
+        .expect("recover_on_startup");
+    assert!(
+        report.reattached >= 1,
+        "recover_on_startup harus me-reattach sesi tmux yang masih hidup"
+    );
+    assert!(mgr_restarted.get_live(&sess.id).is_some());
+
+    // 3. Simulasikan status DB DISCONNECTED sementara sesi tmux deterministik masih hidup ->
+    //    resume_interactive_session harus reattach tanpa gagal / tanpa membuat sesi tmux kedua.
+    mgr_restarted.shutdown_graceful().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    db::sessions::update_status(&state.db, &sess.id, "DISCONNECTED", false)
+        .await
+        .unwrap();
+    assert!(tmux::has_session(&tname));
+
+    let mgr_resume = Arc::new(SessionManager::new(
+        state.db.clone(),
+        cfg.clone(),
+        state.workspace.clone(),
+    ));
+    let resumed = mgr_resume
+        .resume_interactive_session(&sess.id)
+        .await
+        .expect("resume reattach tmux hidup");
+    assert_eq!(resumed.status, "OPEN");
+    assert_eq!(resumed.resume_count, 1);
+    assert!(tmux::has_session(&tname));
+
+    let live = mgr_resume.get_live(&sess.id).expect("live reattached");
+    live.send_input("alive-after-tmux-resume\n".into())
+        .await
+        .expect("send input");
+
+    let mut saw_echo = false;
+    for _ in 0..30 {
+        let rows = db::messages::list_after_seq(&state.db, &sess.id, 0, 500)
+            .await
+            .unwrap();
+        let clean = sanitize_ansi(&String::from_utf8_lossy(&decode_out_bytes(&rows)));
+        if clean.contains("ECHO:alive-after-tmux-resume") {
+            saw_echo = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        saw_echo,
+        "proses di dalam sesi tmux hasil resume harus tetap responsif"
+    );
+
+    mgr_resume.close_session(&sess.id).await.expect("close tmux");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!tmux::has_session(&tname), "close_session harus mematikan sesi tmux");
+
+    let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(&sess.id)
+        .execute(&state.db)
+        .await;
+    let _ = state.workspace.delete_project_safe(pid).await;
+    let _ = fs::remove_dir_all(state.workspace.root());
+}
+

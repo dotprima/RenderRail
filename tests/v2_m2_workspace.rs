@@ -131,6 +131,10 @@ fn default_config_and_example_include_dangerously_skip_permissions() {
         .contains(&"--dangerously-skip-permissions".to_string()));
     assert!(parsed
         .agy
+        .resume_args
+        .contains(&"--dangerously-skip-permissions".to_string()));
+    assert!(parsed
+        .agy
         .job_args
         .contains(&"--dangerously-skip-permissions".to_string()));
 
@@ -139,6 +143,7 @@ fn default_config_and_example_include_dangerously_skip_permissions() {
         r#"
         [agy]
         default_args = []
+        resume_args = ["-c"]
         job_args = ["--output-format", "stream-json"]
         "#,
     )

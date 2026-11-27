@@ -43,6 +43,18 @@ pub fn has_session(tmux_name: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(all(unix, feature = "tmux"))]
+pub fn wait_until_session_ready(tmux_name: &str, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if has_session(tmux_name) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    has_session(tmux_name)
+}
+
 #[cfg(not(all(unix, feature = "tmux")))]
 pub fn has_session(_tmux_name: &str) -> bool {
     false

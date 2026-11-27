@@ -10,7 +10,9 @@ use notify::{
     event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
     Config as NotifyConfig, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode,
 };
-use notify_debouncer_full::{new_debouncer, new_debouncer_opt, DebounceEventResult, Debouncer, FileIdMap};
+use notify_debouncer_full::{
+    new_debouncer, new_debouncer_opt, DebounceEventResult, Debouncer, FileIdMap, RecommendedCache,
+};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -22,7 +24,7 @@ use crate::{
 
 enum ActiveDebouncer {
     #[allow(dead_code)]
-    Native(Debouncer<RecommendedWatcher, FileIdMap>),
+    Native(Debouncer<RecommendedWatcher, RecommendedCache>),
     #[allow(dead_code)]
     Polling(Debouncer<PollWatcher, FileIdMap>),
 }
