@@ -10,11 +10,17 @@ pub struct SessionDto {
     pub closed_at: Option<String>,
 }
 
+/// Pesan sesi yang digunakan pada API riwayat dan WebSocket.
+/// - Untuk sesi `INTERACTIVE`: `data_b64` berisi byte mentah PTY (base64).
+/// - Untuk sesi `JOB` (headless stream-json): `content` berisi teks/event terstruktur.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMessageDto {
     pub seq: u64,
     pub direction: String,
-    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_b64: Option<String>,
     pub created_at: String,
 }
 
@@ -38,7 +44,10 @@ pub enum ServerWsMessage {
     Message {
         seq: u64,
         direction: String,
-        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_b64: Option<String>,
         created_at: String,
         replay: bool,
     },
@@ -161,11 +170,12 @@ impl ReplayBuffer {
 mod tests {
     use super::*;
 
-    fn mk(seq: u64, content: &str) -> SessionMessageDto {
+    fn mk(seq: u64, b64: &str) -> SessionMessageDto {
         SessionMessageDto {
             seq,
             direction: "out".into(),
-            content: content.into(),
+            content: None,
+            data_b64: Some(b64.into()),
             created_at: "2026-01-01 00:00:00".into(),
         }
     }
@@ -175,29 +185,26 @@ mod tests {
         let mut buf = ReplayBuffer::new();
         buf.on_replay_start();
 
-        assert_eq!(buf.on_message(mk(1, "a"), true), ReplayAction::Emit(mk(1, "a")));
-        // Live event seq=2 & seq=3 masuk saat replay belum selesai.
-        assert_eq!(buf.on_message(mk(2, "b"), false), ReplayAction::Buffered);
-        assert_eq!(buf.on_message(mk(3, "c"), false), ReplayAction::Buffered);
-        // Replay mengirim seq=2 juga.
-        assert_eq!(buf.on_message(mk(2, "b"), true), ReplayAction::Emit(mk(2, "b")));
+        assert_eq!(buf.on_message(mk(1, "YQ=="), true), ReplayAction::Emit(mk(1, "YQ==")));
+        assert_eq!(buf.on_message(mk(2, "Yg=="), false), ReplayAction::Buffered);
+        assert_eq!(buf.on_message(mk(3, "Yw=="), false), ReplayAction::Buffered);
+        assert_eq!(buf.on_message(mk(2, "Yg=="), true), ReplayAction::Emit(mk(2, "Yg==")));
 
         let end = buf.on_replay_end(2);
         assert!(!end.need_resync);
-        assert_eq!(end.flushed, vec![mk(3, "c")]);
+        assert_eq!(end.flushed, vec![mk(3, "Yw==")]);
         assert_eq!(buf.last_seq(), 3);
 
-        // Stale seq diabaikan, gap memicu resync.
-        assert_eq!(buf.on_message(mk(3, "c"), false), ReplayAction::Ignore);
-        assert_eq!(buf.on_message(mk(5, "e"), false), ReplayAction::NeedResync);
+        assert_eq!(buf.on_message(mk(3, "Yw=="), false), ReplayAction::Ignore);
+        assert_eq!(buf.on_message(mk(5, "ZQ=="), false), ReplayAction::NeedResync);
     }
 
     #[test]
     fn detects_gap_in_buffered_live_after_replay_end() {
         let mut buf = ReplayBuffer::new();
         buf.on_replay_start();
-        assert_eq!(buf.on_message(mk(1, "a"), true), ReplayAction::Emit(mk(1, "a")));
-        assert_eq!(buf.on_message(mk(4, "d"), false), ReplayAction::Buffered);
+        assert_eq!(buf.on_message(mk(1, "YQ=="), true), ReplayAction::Emit(mk(1, "YQ==")));
+        assert_eq!(buf.on_message(mk(4, "ZA=="), false), ReplayAction::Buffered);
 
         let end = buf.on_replay_end(1);
         assert!(end.need_resync);

@@ -67,7 +67,23 @@ impl IntoResponse for AppError {
 
 #[cfg(feature = "ssr")]
 impl AppError {
+    pub fn http_status(&self) -> StatusCode {
+        match self {
+            AppError::Config(_) | AppError::Database(_) | AppError::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+            AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::NotFound(_) => StatusCode::NOT_FOUND,
+        }
+    }
+
     pub fn into_server_fn_error(self) -> leptos::prelude::ServerFnError {
+        if let Some(resp) = leptos::prelude::use_context::<leptos_axum::ResponseOptions>() {
+            resp.set_status(self.http_status());
+        }
         match self {
             AppError::Database(db_err) => {
                 tracing::error!(error = %db_err, "ServerFn database error");
@@ -76,6 +92,20 @@ impl AppError {
             AppError::Internal(msg) => {
                 tracing::error!(error = %msg, "ServerFn internal error");
                 leptos::prelude::ServerFnError::new("Terjadi kesalahan internal")
+            }
+            AppError::Unauthorized => {
+                tracing::warn!("Akses ditolak: autentikasi gagal");
+                leptos::prelude::ServerFnError::new("Password salah atau belum login")
+            }
+            AppError::Forbidden(msg) => {
+                tracing::warn!(reason = %msg, "Akses ditolak (403)");
+                leptos::prelude::ServerFnError::new(msg)
+            }
+            AppError::RateLimited(secs) => {
+                tracing::warn!(retry_after = secs, "Rate limit login tercapai");
+                leptos::prelude::ServerFnError::new(format!(
+                    "Terlalu banyak percobaan login, coba lagi dalam {secs} detik"
+                ))
             }
             other => leptos::prelude::ServerFnError::new(other.to_string()),
         }

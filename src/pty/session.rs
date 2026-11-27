@@ -22,6 +22,9 @@ use crate::{
     pty::batcher::{spawn_batcher, BatchInput},
 };
 
+const DSR_QUERY: &[u8] = b"\x1b[6n";
+const DSR_REPLY: &[u8] = b"\x1b[1;1R";
+
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     Message(SessionMessageDto),
@@ -30,7 +33,7 @@ pub enum SessionEvent {
 
 pub enum SessionCommand {
     Write(Vec<u8>),
-    /// Balasan kontrol terminal internal (mis. CPR untuk DSR `\x1b[6n`) tanpa dicatat ke riwayat user.
+    /// Balasan kontrol terminal internal saat belum ada klien xterm terhubung.
     WriteRaw(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     Close(oneshot::Sender<()>),
@@ -55,10 +58,13 @@ impl LiveSession {
         on_closed: impl FnOnce(String) + Send + 'static,
     ) -> Result<Arc<Self>, AppError> {
         let pty_system = native_pty_system();
+        let initial_cols = config.pty.initial_cols.clamp(20, 300);
+        let initial_rows = config.pty.initial_rows.clamp(5, 120);
+
         let pair = pty_system
             .openpty(PtySize {
-                rows: 30,
-                cols: 100,
+                rows: initial_rows,
+                cols: initial_cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -67,14 +73,15 @@ impl LiveSession {
         // Spawn langsung binary dari config tanpa shell.
         let mut cmd = CommandBuilder::new(&config.agy.binary);
         cmd.args(&config.agy.interactive_args);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
         if Path::new(&config.agy.working_dir).exists() {
             cmd.cwd(&config.agy.working_dir);
         }
 
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| AppError::Internal(format!("Gagal menjalankan '{}': {e}", config.agy.binary)))?;
+        let child = pair.slave.spawn_command(cmd).map_err(|e| {
+            AppError::Internal(format!("Gagal menjalankan '{}': {e}", config.agy.binary))
+        })?;
         drop(pair.slave);
 
         let reader = pair
@@ -87,8 +94,8 @@ impl LiveSession {
             .map_err(|e| AppError::Internal(format!("Gagal membuka PTY writer: {e}")))?;
 
         let (events_tx, _) = broadcast::channel(config.pty.broadcast_capacity.max(32));
-        // Bagi 8 agar bahkan ekspansi JSON terburuk (\u001b -> 6 byte) tetap muat 1 frame WS.
-        let max_chunk_bytes = (config.server.max_ws_message_bytes / 8).max(1024);
+        // Base64 menambah ~33% ukuran + envelope JSON -> batas chunk mentah <= 1/2 batas frame WS.
+        let max_chunk_bytes = (config.server.max_ws_message_bytes / 2).max(1024);
 
         let batcher = spawn_batcher(
             session_id.clone(),
@@ -98,6 +105,7 @@ impl LiveSession {
             config.pty.flush_max_bytes,
             max_chunk_bytes,
             config.pty.reader_channel_capacity,
+            config.pty.max_history_bytes,
         )
         .await?;
 
@@ -110,6 +118,7 @@ impl LiveSession {
             reader,
             batcher.tx.clone(),
             batcher.dropped_bytes.clone(),
+            events_tx.clone(),
             cmd_tx.clone(),
         );
 
@@ -132,7 +141,11 @@ impl LiveSession {
             closed_cleanup.store(true, Ordering::Release);
 
             if let Err(err) = db::sessions::update_status(&db, &sid_cleanup, "CLOSED", true).await {
-                tracing::error!(session_id = %sid_cleanup, error = %err, "Gagal memperbarui status sesi menjadi CLOSED");
+                tracing::error!(
+                    session_id = %sid_cleanup,
+                    error = %err,
+                    "Gagal memperbarui status sesi menjadi CLOSED"
+                );
             }
 
             let (flush_done_tx, flush_done_rx) = oneshot::channel();
@@ -176,10 +189,14 @@ impl LiveSession {
             return Ok(());
         }
 
-        // Catat input user melalui batcher tunggal sebelum dikirim ke PTY.
-        let _ = self.batch_tx.send(BatchInput::Input(data.clone())).await;
+        // Catat input user sebagai audit (`direction = "in"`); xterm hanya merender stream `out` dari PTY.
+        let _ = self
+            .batch_tx
+            .send(BatchInput::Input(data.as_bytes().to_vec()))
+            .await;
 
-        // Di Windows ConPTY, tombol Enter pada PTY adalah '\r'; di Unix PTY ICRNL menerjemahkan '\r' -> '\n'.
+        // Di Windows ConPTY, Enter pada PTY adalah '\r'; xterm sudah mengirim '\r',
+        // sedangkan input non-xterm (mis. test) yang mengirim '\n' tetap diterjemahkan aman.
         #[cfg(windows)]
         let wire_bytes = data.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
         #[cfg(not(windows))]
@@ -214,13 +231,13 @@ impl LiveSession {
         if self.cmd_tx.send(SessionCommand::Close(done_tx)).await.is_ok() {
             let _ = done_rx.await;
         }
-        // Tunggu sampai batcher menyelesaikan flush terakhir.
         let mut sub = self.events_tx.subscribe();
         if !self.is_closed() {
             let _ = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
                     match sub.recv().await {
-                        Ok(SessionEvent::Closed { .. }) | Err(broadcast::error::RecvError::Closed) => break,
+                        Ok(SessionEvent::Closed { .. })
+                        | Err(broadcast::error::RecvError::Closed) => break,
                         _ => {}
                     }
                 }
@@ -243,27 +260,30 @@ fn spawn_pty_reader(
     mut reader: Box<dyn Read + Send>,
     batch_tx: mpsc::Sender<BatchInput>,
     dropped_bytes: Arc<AtomicUsize>,
+    events_tx: broadcast::Sender<SessionEvent>,
     cmd_tx: mpsc::Sender<SessionCommand>,
 ) {
     tokio::task::spawn_blocking(move || {
         let mut buf = [0u8; 4096];
-        let mut utf8_tail: Vec<u8> = Vec::with_capacity(4);
+        let mut initial_dsr_handled = false;
 
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let text = decode_utf8_streaming(&mut utf8_tail, &buf[..n]);
-                    if text.is_empty() {
-                        continue;
+                    let raw = buf[..n].to_vec();
+                    // Jawab probe DSR awal ConPTY (ESC[6n]) atau saat belum ada klien xterm
+                    // agar proses tidak macet menunggu respons terminal.
+                    let dsr_hits = count_subslice(&raw, DSR_QUERY);
+                    if dsr_hits > 0 && (events_tx.receiver_count() == 0 || !initial_dsr_handled) {
+                        initial_dsr_handled = true;
+                        for _ in 0..dsr_hits {
+                            let _ = cmd_tx.try_send(SessionCommand::WriteRaw(DSR_REPLY.to_vec()));
+                        }
                     }
-                    // Jawab permintaan posisi kursor (DSR: ESC[6n) agar ConPTY Windows dan CLI TUI tidak macet.
-                    let dsr_count = text.matches("\x1b[6n").count();
-                    for _ in 0..dsr_count {
-                        let _ = cmd_tx.try_send(SessionCommand::WriteRaw(b"\x1b[1;1R".to_vec()));
-                    }
-                    let byte_len = text.len();
-                    match batch_tx.try_send(BatchInput::Output(text)) {
+
+                    let byte_len = raw.len();
+                    match batch_tx.try_send(BatchInput::Output(raw)) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             dropped_bytes.fetch_add(byte_len, Ordering::Relaxed);
@@ -276,11 +296,6 @@ fn spawn_pty_reader(
                     break;
                 }
             }
-        }
-
-        if !utf8_tail.is_empty() {
-            let rem = String::from_utf8_lossy(&utf8_tail).into_owned();
-            let _ = batch_tx.try_send(BatchInput::Output(rem));
         }
 
         let _ = cmd_tx.try_send(SessionCommand::NaturalExit);
@@ -335,7 +350,6 @@ fn spawn_command_actor(
             }
         }
 
-        // Pastikan handle PTY ditutup segera agar thread reader mendapat EOF.
         drop(writer);
         drop(master);
 
@@ -376,56 +390,20 @@ fn terminate_child(child: &mut Box<dyn Child + Send + Sync>, pid: Option<u32>, t
     }
 }
 
-fn decode_utf8_streaming(tail: &mut Vec<u8>, chunk: &[u8]) -> String {
-    let mut combined = Vec::with_capacity(tail.len() + chunk.len());
-    combined.extend_from_slice(tail);
-    combined.extend_from_slice(chunk);
-    tail.clear();
-
-    let mut out = String::new();
-    let mut slice = combined.as_slice();
-
-    while !slice.is_empty() {
-        match std::str::from_utf8(slice) {
-            Ok(valid) => {
-                out.push_str(valid);
-                break;
-            }
-            Err(err) => {
-                let valid_len = err.valid_up_to();
-                if valid_len > 0 {
-                    out.push_str(std::str::from_utf8(&slice[..valid_len]).unwrap_or_default());
-                }
-                match err.error_len() {
-                    Some(bad_len) => {
-                        out.push('\u{FFFD}');
-                        slice = &slice[valid_len + bad_len..];
-                    }
-                    None => {
-                        // Incomplete multi-byte UTF-8 di ujung chunk; simpan untuk read berikutnya.
-                        tail.extend_from_slice(&slice[valid_len..]);
-                        break;
-                    }
-                }
-            }
-        }
+fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
     }
-
-    out
+    haystack.windows(needle.len()).filter(|w| *w == needle).count()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::decode_utf8_streaming;
+    use super::{count_subslice, DSR_QUERY};
 
     #[test]
-    fn decodes_split_multibyte_utf8_across_reads() {
-        let full = "cek ✓ selesai".as_bytes();
-        let mut tail = Vec::new();
-        // Potong tepat di tengah karakter 3-byte '✓' (E2 9C 93).
-        let part1 = decode_utf8_streaming(&mut tail, &full[..5]);
-        let part2 = decode_utf8_streaming(&mut tail, &full[5..]);
-        assert!(tail.is_empty());
-        assert_eq!(format!("{part1}{part2}"), "cek ✓ selesai");
+    fn detects_dsr_query_in_raw_bytes() {
+        assert_eq!(count_subslice(b"abc\x1b[6ndef\x1b[6n", DSR_QUERY), 2);
+        assert_eq!(count_subslice(b"\x1b[32mhi", DSR_QUERY), 0);
     }
 }

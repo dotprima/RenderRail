@@ -18,10 +18,14 @@ fn to_session_dto(row: crate::db::sessions::SessionRecord) -> SessionDto {
 
 #[cfg(feature = "ssr")]
 fn to_message_dto(row: crate::db::messages::SessionMessageRecord) -> SessionMessageDto {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+    let data_b64 = row.payload.as_ref().map(|p| BASE64.encode(p));
     SessionMessageDto {
         seq: row.seq,
         direction: row.direction,
         content: row.content,
+        data_b64,
         created_at: row.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
     }
 }

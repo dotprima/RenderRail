@@ -23,7 +23,11 @@ pub fn shell(options: LeptosOptions) -> impl IntoView {
         <html lang="id">
             <head>
                 <meta charset="utf-8"/>
-                <meta name="viewport" content="width=device-width, initial-scale=1"/>
+                <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content"/>
+                <link rel="stylesheet" href="/vendor/xterm/xterm.css"/>
+                <script src="/vendor/xterm/xterm.js"></script>
+                <script src="/vendor/xterm/addon-fit.js"></script>
+                <script src="/js/xterm_bridge.js"></script>
                 <AutoReload options=options.clone()/>
                 <HydrationScripts options/>
                 <MetaTags/>

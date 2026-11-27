@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use sqlx::MySqlPool;
 use tokio::{
@@ -21,8 +22,8 @@ use crate::{
 };
 
 pub enum BatchInput {
-    Output(String),
-    Input(String),
+    Output(Vec<u8>),
+    Input(Vec<u8>),
     Flush(oneshot::Sender<()>),
     CloseAndFlush {
         status: String,
@@ -32,7 +33,7 @@ pub enum BatchInput {
 
 struct PendingEntry {
     direction: &'static str,
-    content: String,
+    bytes: Vec<u8>,
 }
 
 pub struct BatcherHandle {
@@ -40,9 +41,10 @@ pub struct BatcherHandle {
     pub dropped_bytes: Arc<AtomicUsize>,
 }
 
-/// Menjalankan satu penulis `seq` tunggal per sesi.
-/// Menggabungkan chunk output (coalescing) hingga `flush_interval_ms` atau `flush_max_bytes`,
-/// menulis ke MySQL `session_messages`, lalu mem-broadcast event ke klien WebSocket.
+/// Penulis `seq` tunggal per sesi interaktif.
+/// Menyimpan byte mentah PTY ke kolom `payload` (LONGBLOB) secara batched dan
+/// memangkas byte terlama saat melebihi `max_history_bytes`.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_batcher(
     session_id: String,
     db: MySqlPool,
@@ -51,8 +53,11 @@ pub async fn spawn_batcher(
     flush_max_bytes: usize,
     max_chunk_bytes: usize,
     channel_capacity: usize,
+    max_history_bytes: usize,
 ) -> Result<BatcherHandle, AppError> {
     let initial_seq = db::messages::max_seq(&db, &session_id).await? + 1;
+    let initial_stored = db::messages::total_stored_bytes(&db, &session_id).await? as usize;
+
     let (tx, mut rx) = mpsc::channel::<BatchInput>(channel_capacity.max(16));
     let dropped_bytes = Arc::new(AtomicUsize::new(0));
     let dropped_ref = dropped_bytes.clone();
@@ -62,6 +67,7 @@ pub async fn spawn_batcher(
 
     tokio::spawn(async move {
         let mut next_seq = initial_seq;
+        let mut stored_bytes = initial_stored;
         let mut pending: Vec<PendingEntry> = Vec::new();
         let mut pending_bytes: usize = 0;
 
@@ -73,38 +79,92 @@ pub async fn spawn_batcher(
                 _ = ticker.tick() => {
                     append_dropped_notice(&dropped_ref, &mut pending, &mut pending_bytes, flush_limit);
                     if !pending.is_empty() {
-                        flush_pending(&db, &session_id, &events_tx, &mut next_seq, &mut pending, &mut pending_bytes).await;
+                        flush_pending(
+                            &db,
+                            &session_id,
+                            &events_tx,
+                            &mut next_seq,
+                            &mut stored_bytes,
+                            max_history_bytes,
+                            &mut pending,
+                            &mut pending_bytes,
+                        ).await;
                     }
                 }
                 maybe_item = rx.recv() => {
                     match maybe_item {
-                        Some(BatchInput::Output(text)) => {
+                        Some(BatchInput::Output(bytes)) => {
                             append_dropped_notice(&dropped_ref, &mut pending, &mut pending_bytes, flush_limit);
-                            push_entry(&mut pending, &mut pending_bytes, "out", text, flush_limit);
+                            push_entry(&mut pending, &mut pending_bytes, "out", bytes, flush_limit);
                             if pending_bytes >= flush_limit {
-                                flush_pending(&db, &session_id, &events_tx, &mut next_seq, &mut pending, &mut pending_bytes).await;
+                                flush_pending(
+                                    &db,
+                                    &session_id,
+                                    &events_tx,
+                                    &mut next_seq,
+                                    &mut stored_bytes,
+                                    max_history_bytes,
+                                    &mut pending,
+                                    &mut pending_bytes,
+                                ).await;
                             }
                         }
-                        Some(BatchInput::Input(text)) => {
+                        Some(BatchInput::Input(bytes)) => {
                             append_dropped_notice(&dropped_ref, &mut pending, &mut pending_bytes, flush_limit);
-                            push_entry(&mut pending, &mut pending_bytes, "in", text, flush_limit);
-                            flush_pending(&db, &session_id, &events_tx, &mut next_seq, &mut pending, &mut pending_bytes).await;
+                            push_entry(&mut pending, &mut pending_bytes, "in", bytes, flush_limit);
+                            flush_pending(
+                                &db,
+                                &session_id,
+                                &events_tx,
+                                &mut next_seq,
+                                &mut stored_bytes,
+                                max_history_bytes,
+                                &mut pending,
+                                &mut pending_bytes,
+                            ).await;
                         }
                         Some(BatchInput::Flush(done)) => {
                             drain_ready(&mut rx, &dropped_ref, &mut pending, &mut pending_bytes, flush_limit);
-                            flush_pending(&db, &session_id, &events_tx, &mut next_seq, &mut pending, &mut pending_bytes).await;
+                            flush_pending(
+                                &db,
+                                &session_id,
+                                &events_tx,
+                                &mut next_seq,
+                                &mut stored_bytes,
+                                max_history_bytes,
+                                &mut pending,
+                                &mut pending_bytes,
+                            ).await;
                             let _ = done.send(());
                         }
                         Some(BatchInput::CloseAndFlush { status, done }) => {
                             drain_ready(&mut rx, &dropped_ref, &mut pending, &mut pending_bytes, flush_limit);
-                            flush_pending(&db, &session_id, &events_tx, &mut next_seq, &mut pending, &mut pending_bytes).await;
+                            flush_pending(
+                                &db,
+                                &session_id,
+                                &events_tx,
+                                &mut next_seq,
+                                &mut stored_bytes,
+                                max_history_bytes,
+                                &mut pending,
+                                &mut pending_bytes,
+                            ).await;
                             let _ = events_tx.send(SessionEvent::Closed { status });
                             let _ = done.send(());
                             break;
                         }
                         None => {
                             append_dropped_notice(&dropped_ref, &mut pending, &mut pending_bytes, flush_limit);
-                            flush_pending(&db, &session_id, &events_tx, &mut next_seq, &mut pending, &mut pending_bytes).await;
+                            flush_pending(
+                                &db,
+                                &session_id,
+                                &events_tx,
+                                &mut next_seq,
+                                &mut stored_bytes,
+                                max_history_bytes,
+                                &mut pending,
+                                &mut pending_bytes,
+                            ).await;
                             break;
                         }
                     }
@@ -126,11 +186,11 @@ fn drain_ready(
     append_dropped_notice(dropped_ref, pending, pending_bytes, max_chunk_bytes);
     while let Ok(item) = rx.try_recv() {
         match item {
-            BatchInput::Output(text) => {
-                push_entry(pending, pending_bytes, "out", text, max_chunk_bytes);
+            BatchInput::Output(bytes) => {
+                push_entry(pending, pending_bytes, "out", bytes, max_chunk_bytes);
             }
-            BatchInput::Input(text) => {
-                push_entry(pending, pending_bytes, "in", text, max_chunk_bytes);
+            BatchInput::Input(bytes) => {
+                push_entry(pending, pending_bytes, "in", bytes, max_chunk_bytes);
             }
             BatchInput::Flush(done) => {
                 let _ = done.send(());
@@ -150,8 +210,12 @@ fn append_dropped_notice(
 ) {
     let dropped = dropped_ref.swap(0, Ordering::AcqRel);
     if dropped > 0 {
-        tracing::warn!(dropped_bytes = dropped, "Buffer reader PTY penuh, sebagian output dilewati");
-        let notice = format!("\n[renderrail: buffer output penuh, {dropped} byte dilewati]\n");
+        tracing::warn!(
+            dropped_bytes = dropped,
+            "Buffer reader PTY penuh, sebagian output dilewati"
+        );
+        let notice = format!("\r\n[renderrail: buffer output penuh, {dropped} byte dilewati]\r\n")
+            .into_bytes();
         push_entry(pending, pending_bytes, "out", notice, max_chunk_bytes);
     }
 }
@@ -160,18 +224,18 @@ fn push_entry(
     pending: &mut Vec<PendingEntry>,
     pending_bytes: &mut usize,
     direction: &'static str,
-    text: String,
+    bytes: Vec<u8>,
     max_chunk_bytes: usize,
 ) {
-    if text.is_empty() {
+    if bytes.is_empty() {
         return;
     }
 
-    for piece in split_utf8_chunks(&text, max_chunk_bytes) {
+    for piece in bytes.chunks(max_chunk_bytes.max(1)) {
         if direction == "out" {
             if let Some(last) = pending.last_mut() {
-                if last.direction == "out" && last.content.len() + piece.len() <= max_chunk_bytes {
-                    last.content.push_str(piece);
+                if last.direction == "out" && last.bytes.len() + piece.len() <= max_chunk_bytes {
+                    last.bytes.extend_from_slice(piece);
                     *pending_bytes += piece.len();
                     continue;
                 }
@@ -180,16 +244,19 @@ fn push_entry(
         *pending_bytes += piece.len();
         pending.push(PendingEntry {
             direction,
-            content: piece.to_string(),
+            bytes: piece.to_vec(),
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_pending(
     db: &MySqlPool,
     session_id: &str,
     events_tx: &broadcast::Sender<SessionEvent>,
     next_seq: &mut u64,
+    stored_bytes: &mut usize,
+    max_history_bytes: usize,
     pending: &mut Vec<PendingEntry>,
     pending_bytes: &mut usize,
 ) {
@@ -203,22 +270,28 @@ async fn flush_pending(
     let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     let mut rows = Vec::with_capacity(entries.len());
     let mut dtos = Vec::with_capacity(entries.len());
+    let mut added_bytes: usize = 0;
 
     let start_seq = *next_seq;
     for entry in entries {
         let seq = *next_seq;
         *next_seq += 1;
+        added_bytes += entry.bytes.len();
+
+        let encoded = BASE64.encode(&entry.bytes);
         dtos.push(SessionMessageDto {
             seq,
             direction: entry.direction.to_string(),
-            content: entry.content.clone(),
+            content: None,
+            data_b64: Some(encoded),
             created_at: now_str.clone(),
         });
         rows.push(NewSessionMessage {
             session_id: session_id.to_string(),
             seq,
             direction: entry.direction,
-            content: entry.content,
+            content: None,
+            payload: Some(entry.bytes),
         });
     }
 
@@ -230,51 +303,30 @@ async fn flush_pending(
             error = %err,
             "Gagal menyimpan batch session_messages ke MySQL"
         );
-        // Kembalikan next_seq agar tidak membuat lompatan permanen bila insert gagal.
         *next_seq = start_seq;
         return;
     }
 
+    *stored_bytes = stored_bytes.saturating_add(added_bytes);
+
     for dto in dtos {
         let _ = events_tx.send(SessionEvent::Message(dto));
     }
-}
 
-pub fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
-    if s.len() <= max_bytes || max_bytes == 0 {
-        return vec![s];
-    }
-
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < s.len() {
-        let mut end = (start + max_bytes).min(s.len());
-        while end > start && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start {
-            // Pastikan maju minimal satu karakter bila max_bytes < ukuran char UTF-8.
-            if let Some(ch) = s[start..].chars().next() {
-                end = start + ch.len_utf8();
-            } else {
-                break;
+    if max_history_bytes > 0 && *stored_bytes > max_history_bytes {
+        let target = (max_history_bytes * 4) / 5;
+        match db::messages::prune_oldest_to_budget(db, session_id, target).await {
+            Ok(pruned) => {
+                if pruned > 0 {
+                    tracing::debug!(session_id, pruned, "Memangkas riwayat sesi lama");
+                }
+                if let Ok(actual) = db::messages::total_stored_bytes(db, session_id).await {
+                    *stored_bytes = actual as usize;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(session_id, error = %err, "Gagal memangkas riwayat sesi lama");
             }
         }
-        chunks.push(&s[start..end]);
-        start = end;
-    }
-    chunks
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_utf8_chunks;
-
-    #[test]
-    fn splits_multibyte_utf8_on_char_boundaries() {
-        let text = "halo✓dunia✓test";
-        let chunks = split_utf8_chunks(text, 6);
-        assert_eq!(chunks.concat(), text);
-        assert!(chunks.iter().all(|c| c.len() <= 6));
     }
 }

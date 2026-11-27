@@ -2,7 +2,7 @@
 bind_addr = "127.0.0.1"
 port = 3000
 # Daftar Origin yang diizinkan untuk WebSocket dan POST sensitif (eksplisit, tidak disimpulkan dari Host)
-allowed_origins = ["http://127.0.0.1:3000"]
+allowed_origins = ["http://127.0.0.1:3000", "http://localhost:3000"]
 # Daftar IP reverse proxy tepercaya; X-Forwarded-For hanya dibaca jika peer termasuk daftar ini
 trusted_proxies = ["127.0.0.1"]
 # Set true di produksi di belakang HTTPS (Caddy/nginx)
@@ -44,10 +44,16 @@ output_file_stable_ms = 1500
 prompt_marker = ""
 
 [pty]
+initial_cols = 100
+initial_rows = 30
 flush_interval_ms = 75
 flush_max_bytes = 32768
 broadcast_capacity = 256
 reader_channel_capacity = 512
+# Batas total byte riwayat per sesi interaktif (4 MiB). 0 = tanpa batas.
+max_history_bytes = 4194304
+# Batas byte tail saat replay awal (512 KiB) agar sesi panjang tetap responsif di browser.
+replay_max_bytes = 524288
 
 [cleanup]
 enabled = false

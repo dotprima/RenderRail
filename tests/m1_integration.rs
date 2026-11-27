@@ -37,13 +37,15 @@ async fn migrations_and_crud_smoke() {
             session_id: session.id.clone(),
             seq: 1,
             direction: "in",
-            content: "hello\n".into(),
+            content: Some("hello\n".into()),
+            payload: Some(b"hello\n".to_vec()),
         },
         NewSessionMessage {
             session_id: session.id.clone(),
             seq: 2,
             direction: "out",
-            content: "world\n".into(),
+            content: Some("world\n".into()),
+            payload: Some(b"world\n".to_vec()),
         },
     ];
     db::messages::insert_batch(&pool, &batch)
@@ -55,7 +57,8 @@ async fn migrations_and_crud_smoke() {
         .expect("list_after_seq should succeed");
     assert_eq!(after_one.len(), 1);
     assert_eq!(after_one[0].seq, 2);
-    assert_eq!(after_one[0].content, "world\n");
+    assert_eq!(after_one[0].content.as_deref(), Some("world\n"));
+    assert_eq!(after_one[0].payload.as_deref(), Some(&b"world\n"[..]));
 
     let max_seq = db::messages::max_seq(&pool, &session.id)
         .await

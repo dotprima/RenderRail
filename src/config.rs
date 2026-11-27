@@ -136,19 +136,29 @@ pub enum CompletionMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct PtyConfig {
+    pub initial_cols: u16,
+    pub initial_rows: u16,
     pub flush_interval_ms: u64,
     pub flush_max_bytes: usize,
     pub broadcast_capacity: usize,
     pub reader_channel_capacity: usize,
+    /// Batas total byte riwayat per sesi interaktif di DB (0 = tanpa batas).
+    pub max_history_bytes: usize,
+    /// Batas byte tail saat replay awal (`last_seq = 0`) agar browser tidak hang.
+    pub replay_max_bytes: usize,
 }
 
 impl Default for PtyConfig {
     fn default() -> Self {
         Self {
+            initial_cols: 100,
+            initial_rows: 30,
             flush_interval_ms: 75,
             flush_max_bytes: 32_768,
             broadcast_capacity: 256,
             reader_channel_capacity: 512,
+            max_history_bytes: 4 * 1024 * 1024,
+            replay_max_bytes: 512 * 1024,
         }
     }
 }

@@ -6,17 +6,20 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use crate::{
-    db::{self, sessions::SessionRecord},
+    db::{self, messages::SessionMessageRecord, sessions::SessionRecord},
     error::AppError,
     protocol::{ClientWsMessage, ServerWsMessage},
-    pty::{batcher::split_utf8_chunks, SessionEvent},
+    pty::SessionEvent,
     state::AppState,
 };
+
+const REPLAY_PAGE_LIMIT: i64 = 64;
 
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
@@ -56,7 +59,6 @@ async fn handle_socket(
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let live = state.sessions.get_live(&session.id);
-    // Subscribe ke broadcast SEBELUM replay DB agar tidak ada pesan terlewat di celah transisi.
     let mut live_rx = live.as_ref().map(|s| s.subscribe());
 
     let mut sent_seq = match send_replay(
@@ -91,7 +93,18 @@ async fn handle_socket(
                         if msg.seq <= sent_seq {
                             continue;
                         }
-                        if send_message_chunks(&mut ws_tx, msg.seq, &msg.direction, &msg.content, &msg.created_at, false, max_ws_bytes).await.is_err() {
+                        if send_json(
+                            &mut ws_tx,
+                            &ServerWsMessage::Message {
+                                seq: msg.seq,
+                                direction: msg.direction,
+                                content: msg.content,
+                                data_b64: msg.data_b64,
+                                created_at: msg.created_at,
+                                replay: false,
+                            },
+                            max_ws_bytes,
+                        ).await.is_err() {
                             break;
                         }
                         sent_seq = msg.seq;
@@ -228,7 +241,6 @@ async fn handle_socket(
             }
         }
     }
-    // Putusnya WebSocket hanya menutup koneksi ini, tidak menghentikan PTY.
 }
 
 async fn recv_live(
@@ -249,10 +261,24 @@ async fn send_replay(
     kind: &str,
     max_ws_bytes: usize,
 ) -> Result<u64, ()> {
+    // Saat koneksi awal (`from_seq == 0`) pada sesi interaktif panjang, batasi replay ke tail
+    // `replay_max_bytes` agar browser tidak hang.
+    let start_after = if from_seq == 0 && kind == "INTERACTIVE" && state.config.pty.replay_max_bytes > 0 {
+        db::messages::tail_after_seq_for_budget(
+            &state.db,
+            session_id,
+            state.config.pty.replay_max_bytes,
+        )
+        .await
+        .unwrap_or(0)
+    } else {
+        from_seq
+    };
+
     send_json(
         ws_tx,
         &ServerWsMessage::ReplayStart {
-            from_seq,
+            from_seq: start_after,
             status: status.to_string(),
             kind: kind.to_string(),
         },
@@ -260,9 +286,9 @@ async fn send_replay(
     )
     .await?;
 
-    let mut cursor = from_seq;
+    let mut cursor = start_after;
     loop {
-        let rows = match db::messages::list_after_seq(&state.db, session_id, cursor, 200).await {
+        let rows = match db::messages::list_after_seq(&state.db, session_id, cursor, REPLAY_PAGE_LIMIT).await {
             Ok(rows) => rows,
             Err(err) => {
                 tracing::error!(session_id, error = %err, "Gagal membaca replay dari MySQL");
@@ -283,17 +309,7 @@ async fn send_replay(
         }
 
         for row in rows {
-            let created_at = row.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-            send_message_chunks(
-                ws_tx,
-                row.seq,
-                &row.direction,
-                &row.content,
-                &created_at,
-                true,
-                max_ws_bytes,
-            )
-            .await?;
+            send_record(ws_tx, &row, kind, max_ws_bytes).await?;
             cursor = row.seq;
         }
     }
@@ -302,42 +318,44 @@ async fn send_replay(
     Ok(cursor)
 }
 
-async fn send_message_chunks(
+async fn send_record(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    seq: u64,
-    direction: &str,
-    content: &str,
-    created_at: &str,
-    replay: bool,
+    row: &SessionMessageRecord,
+    kind: &str,
     max_ws_bytes: usize,
 ) -> Result<(), ()> {
-    let msg = ServerWsMessage::Message {
-        seq,
-        direction: direction.to_string(),
-        content: content.to_string(),
-        created_at: created_at.to_string(),
-        replay,
-    };
+    let created_at = row.created_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
 
-    if let Ok(json) = serde_json::to_string(&msg) {
-        if json.len() <= max_ws_bytes {
-            return ws_tx.send(Message::Text(json.into())).await.map_err(|_| ());
-        }
-    }
-
-    // Fallback bila baris historis terlalu besar untuk satu frame WS: potong aman tanpa melebihi batas.
-    let safe_limit = (max_ws_bytes / 2).max(512);
-    for chunk in split_utf8_chunks(content, safe_limit) {
-        let part = ServerWsMessage::Message {
-            seq,
-            direction: direction.to_string(),
-            content: chunk.to_string(),
-            created_at: created_at.to_string(),
-            replay,
+    if kind == "INTERACTIVE" {
+        let raw_bytes: &[u8] = if let Some(ref p) = row.payload {
+            p.as_slice()
+        } else if let Some(ref c) = row.content {
+            c.as_bytes()
+        } else {
+            &[]
         };
-        send_json(ws_tx, &part, max_ws_bytes).await?;
+
+        let encoded = BASE64.encode(raw_bytes);
+        let msg = ServerWsMessage::Message {
+            seq: row.seq,
+            direction: row.direction.clone(),
+            content: None,
+            data_b64: Some(encoded),
+            created_at,
+            replay: true,
+        };
+        send_json(ws_tx, &msg, max_ws_bytes).await
+    } else {
+        let msg = ServerWsMessage::Message {
+            seq: row.seq,
+            direction: row.direction.clone(),
+            content: row.content.clone(),
+            data_b64: None,
+            created_at,
+            replay: true,
+        };
+        send_json(ws_tx, &msg, max_ws_bytes).await
     }
-    Ok(())
 }
 
 async fn send_json(
@@ -347,7 +365,11 @@ async fn send_json(
 ) -> Result<(), ()> {
     let json = serde_json::to_string(payload).map_err(|_| ())?;
     if json.len() > max_ws_bytes {
-        tracing::warn!(len = json.len(), max_ws_bytes, "Frame keluar melebihi batas ukuran WS");
+        tracing::warn!(
+            len = json.len(),
+            max_ws_bytes,
+            "Frame keluar melebihi batas ukuran WS"
+        );
         return Err(());
     }
     ws_tx.send(Message::Text(json.into())).await.map_err(|_| ())

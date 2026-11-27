@@ -2,7 +2,6 @@ use leptos::prelude::*;
 use leptos_router::{components::A, hooks::use_params_map};
 
 use crate::{
-    ansi::sanitize_ansi,
     app::layout::AppLayout,
     protocol::SessionMessageDto,
     server_fns::sessions::{close_session, get_session},
@@ -36,23 +35,62 @@ impl ConnState {
     }
 }
 
+#[cfg(feature = "hydrate")]
+mod xterm_ffi {
+    use wasm_bindgen::prelude::*;
+    use web_sys::HtmlElement;
+
+    #[wasm_bindgen]
+    extern "C" {
+        pub type TermHandle;
+
+        #[wasm_bindgen(js_namespace = ["window", "RenderRailTerm"], js_name = mount, catch)]
+        pub fn mount_term(
+            el: &HtmlElement,
+            on_input: &js_sys::Function,
+            on_resize: &js_sys::Function,
+            is_replaying: &js_sys::Function,
+        ) -> Result<TermHandle, JsValue>;
+
+        #[wasm_bindgen(method, js_name = writeBase64)]
+        pub fn write_base64(this: &TermHandle, b64: &str);
+
+        #[wasm_bindgen(method)]
+        pub fn flush(this: &TermHandle);
+
+        #[wasm_bindgen(method)]
+        pub fn reset(this: &TermHandle);
+
+        #[wasm_bindgen(method, js_name = fitAndReport)]
+        pub fn fit_and_report(this: &TermHandle, force: bool);
+
+        #[wasm_bindgen(method)]
+        pub fn focus(this: &TermHandle);
+
+        #[wasm_bindgen(method)]
+        pub fn dispose(this: &TermHandle);
+    }
+}
+
 #[component]
 pub fn SessionDetailPage() -> impl IntoView {
     let params = use_params_map();
     let session_id = move || params.read().get("id").unwrap_or_default();
 
-    let messages = RwSignal::new(Vec::<SessionMessageDto>::new());
     let session_status = RwSignal::new(String::from("OPEN"));
     let session_kind = RwSignal::new(String::from("INTERACTIVE"));
     let conn_state = RwSignal::new(ConnState::Connecting);
     let ws_error = RwSignal::new(Option::<String>::None);
-    let input_text = RwSignal::new(String::new());
-    let stick_to_bottom = RwSignal::new(true);
+    // Hanya dipakai untuk sesi JOB (log teks/event terstruktur, bukan xterm).
+    let job_logs = RwSignal::new(Vec::<SessionMessageDto>::new());
 
-    let scroll_ref = NodeRef::<leptos::html::Div>::new();
+    let xterm_host_ref = NodeRef::<leptos::html::Div>::new();
 
     #[cfg(feature = "hydrate")]
     let send_fn: RwSignal<Option<std::rc::Rc<dyn Fn(String)>>, LocalStorage> =
+        RwSignal::new_local(None);
+    #[cfg(feature = "hydrate")]
+    let focus_fn: RwSignal<Option<std::rc::Rc<dyn Fn()>>, LocalStorage> =
         RwSignal::new_local(None);
 
     let session_res = Resource::new(session_id, |id| async move {
@@ -82,17 +120,6 @@ pub fn SessionDetailPage() -> impl IntoView {
         }
     });
 
-    // Auto-scroll ke bawah bila pengguna berada di dekat dasar viewport.
-    #[cfg(feature = "hydrate")]
-    Effect::new(move |_| {
-        let _len = messages.with(|m| m.len());
-        if stick_to_bottom.get_untracked() {
-            if let Some(el) = scroll_ref.get() {
-                el.set_scroll_top(el.scroll_height());
-            }
-        }
-    });
-
     #[cfg(feature = "hydrate")]
     {
         use std::{cell::RefCell, rc::Rc};
@@ -107,18 +134,24 @@ pub fn SessionDetailPage() -> impl IntoView {
             if sid.is_empty() {
                 return;
             }
+            let Some(host_el) = xterm_host_ref.get() else {
+                return;
+            };
 
-            messages.set(Vec::new());
             ws_error.set(None);
+            job_logs.set(Vec::new());
             conn_state.set(ConnState::Connecting);
 
             let replay_buf = Rc::new(RefCell::new(ReplayBuffer::new()));
             let active_ws: Rc<RefCell<Option<WebSocket>>> = Rc::new(RefCell::new(None));
+            let term_handle: Rc<RefCell<Option<xterm_ffi::TermHandle>>> =
+                Rc::new(RefCell::new(None));
             let retry_timer: Rc<RefCell<Option<i32>>> = Rc::new(RefCell::new(None));
             let retry_attempt: Rc<RefCell<u32>> = Rc::new(RefCell::new(0));
             let disposed = Rc::new(RefCell::new(false));
-            // Simpan closure agar tidak ter-drop selama socket/timer masih hidup.
-            let closures: Rc<RefCell<Vec<Box<dyn std::any::Any>>>> =
+            let ws_closures: Rc<RefCell<Vec<Box<dyn std::any::Any>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let term_closures: Rc<RefCell<Vec<Box<dyn std::any::Any>>>> =
                 Rc::new(RefCell::new(Vec::new()));
 
             let send_ws_cmd: Rc<dyn Fn(ClientWsMessage)> = {
@@ -134,24 +167,105 @@ pub fn SessionDetailPage() -> impl IntoView {
                 })
             };
 
-            let send_input_cb: Rc<dyn Fn(String)> = {
-                let send_ws_cmd = send_ws_cmd.clone();
-                Rc::new(move |data: String| {
-                    send_ws_cmd(ClientWsMessage::Input { data });
-                })
-            };
-            send_fn.set(Some(send_input_cb));
+            // Mount xterm.js untuk sesi interaktif.
+            {
+                let on_input_cb = {
+                    let send_ws_cmd = send_ws_cmd.clone();
+                    Closure::<dyn FnMut(String)>::new(move |data: String| {
+                        if session_status.get_untracked() == "OPEN"
+                            && session_kind.get_untracked() == "INTERACTIVE"
+                        {
+                            send_ws_cmd(ClientWsMessage::Input { data });
+                        }
+                    })
+                };
 
+                let on_resize_cb = {
+                    let send_ws_cmd = send_ws_cmd.clone();
+                    Closure::<dyn FnMut(u16, u16)>::new(move |cols: u16, rows: u16| {
+                        if session_kind.get_untracked() == "INTERACTIVE" {
+                            send_ws_cmd(ClientWsMessage::Resize { cols, rows });
+                        }
+                    })
+                };
+
+                let is_replaying_cb = {
+                    let replay_buf = replay_buf.clone();
+                    Closure::<dyn FnMut() -> bool>::new(move || replay_buf.borrow().is_replaying())
+                };
+
+                let html_el: &web_sys::HtmlElement = host_el.unchecked_ref();
+                match xterm_ffi::mount_term(
+                    html_el,
+                    on_input_cb.as_ref().unchecked_ref(),
+                    on_resize_cb.as_ref().unchecked_ref(),
+                    is_replaying_cb.as_ref().unchecked_ref(),
+                ) {
+                    Ok(handle) => {
+                        *term_handle.borrow_mut() = Some(handle);
+                    }
+                    Err(err) => {
+                        ws_error.set(Some(format!("Gagal memuat xterm.js: {err:?}")));
+                    }
+                }
+
+                term_closures.borrow_mut().push(Box::new(on_input_cb));
+                term_closures.borrow_mut().push(Box::new(on_resize_cb));
+                term_closures.borrow_mut().push(Box::new(is_replaying_cb));
+            }
+
+            {
+                let send_ws_cmd = send_ws_cmd.clone();
+                send_fn.set(Some(Rc::new(move |data: String| {
+                    if session_status.get_untracked() == "OPEN"
+                        && session_kind.get_untracked() == "INTERACTIVE"
+                    {
+                        send_ws_cmd(ClientWsMessage::Input { data });
+                    }
+                })));
+            }
+
+            {
+                let term_handle = term_handle.clone();
+                focus_fn.set(Some(Rc::new(move || {
+                    if let Some(h) = term_handle.borrow().as_ref() {
+                        h.focus();
+                    }
+                })));
+            }
+
+            fn write_dto_to_view(
+                item: SessionMessageDto,
+                kind: &str,
+                term_handle: &Rc<RefCell<Option<xterm_ffi::TermHandle>>>,
+                job_logs: RwSignal<Vec<SessionMessageDto>>,
+            ) {
+                if kind == "INTERACTIVE" {
+                    // Hanya tulis stream `out` dari PTY ke xterm agar input tidak ter-echo ganda saat replay.
+                    if item.direction == "out" {
+                        if let Some(b64) = item.data_b64.as_deref() {
+                            if let Some(h) = term_handle.borrow().as_ref() {
+                                h.write_base64(b64);
+                            }
+                        }
+                    }
+                } else {
+                    job_logs.update(|list| list.push(item));
+                }
+            }
+
+            #[allow(clippy::too_many_arguments)]
             fn connect_socket(
                 sid: String,
                 replay_buf: Rc<RefCell<ReplayBuffer>>,
                 active_ws: Rc<RefCell<Option<WebSocket>>>,
+                term_handle: Rc<RefCell<Option<xterm_ffi::TermHandle>>>,
                 retry_timer: Rc<RefCell<Option<i32>>>,
                 retry_attempt: Rc<RefCell<u32>>,
                 disposed: Rc<RefCell<bool>>,
-                closures: Rc<RefCell<Vec<Box<dyn std::any::Any>>>>,
+                ws_closures: Rc<RefCell<Vec<Box<dyn std::any::Any>>>>,
                 send_ws_cmd: Rc<dyn Fn(ClientWsMessage)>,
-                messages: RwSignal<Vec<SessionMessageDto>>,
+                job_logs: RwSignal<Vec<SessionMessageDto>>,
                 session_status: RwSignal<String>,
                 session_kind: RwSignal<String>,
                 conn_state: RwSignal<ConnState>,
@@ -181,31 +295,28 @@ pub fn SessionDetailPage() -> impl IntoView {
                 };
 
                 *active_ws.borrow_mut() = Some(ws.clone());
-                closures.borrow_mut().clear();
+                ws_closures.borrow_mut().clear();
 
-                // onopen
+                // onopen: langsung kirim ukuran terminal klien agar PTY menyesuaikan viewport
                 {
                     let retry_attempt = retry_attempt.clone();
-                    let send_ws_cmd = send_ws_cmd.clone();
+                    let term_handle = term_handle.clone();
                     let cb = Closure::<dyn FnMut()>::new(move || {
                         *retry_attempt.borrow_mut() = 0;
                         conn_state.set(ConnState::Connected);
                         ws_error.set(None);
-                        // Kirim ukuran terminal awal yang wajar untuk desktop/HP.
-                        let cols = web_sys::window()
-                            .and_then(|w| w.inner_width().ok())
-                            .and_then(|v| v.as_f64())
-                            .map(|w| ((w / 9.0) as u16).clamp(40, 140))
-                            .unwrap_or(100);
-                        send_ws_cmd(ClientWsMessage::Resize { cols, rows: 32 });
+                        if let Some(h) = term_handle.borrow().as_ref() {
+                            h.fit_and_report(true);
+                        }
                     });
                     ws.set_onopen(Some(cb.as_ref().unchecked_ref()));
-                    closures.borrow_mut().push(Box::new(cb));
+                    ws_closures.borrow_mut().push(Box::new(cb));
                 }
 
                 // onmessage
                 {
                     let replay_buf = replay_buf.clone();
+                    let term_handle = term_handle.clone();
                     let send_ws_cmd = send_ws_cmd.clone();
                     let cb = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
                         let Some(text) = ev.data().as_string() else {
@@ -215,15 +326,26 @@ pub fn SessionDetailPage() -> impl IntoView {
                             return;
                         };
                         match parsed {
-                            ServerWsMessage::ReplayStart { status, kind, .. } => {
+                            ServerWsMessage::ReplayStart {
+                                from_seq,
+                                status,
+                                kind,
+                            } => {
                                 session_status.set(status);
                                 session_kind.set(kind);
+                                // Jika server memulai ulang dari seq 0 sementara klien belum punya baseline, bersihkan layar.
+                                if from_seq == 0 && replay_buf.borrow().last_seq() == 0 {
+                                    if let Some(h) = term_handle.borrow().as_ref() {
+                                        h.reset();
+                                    }
+                                }
                                 replay_buf.borrow_mut().on_replay_start();
                             }
                             ServerWsMessage::Message {
                                 seq,
                                 direction,
                                 content,
+                                data_b64,
                                 created_at,
                                 replay,
                             } => {
@@ -231,12 +353,14 @@ pub fn SessionDetailPage() -> impl IntoView {
                                     seq,
                                     direction,
                                     content,
+                                    data_b64,
                                     created_at,
                                 };
                                 let action = replay_buf.borrow_mut().on_message(dto, replay);
+                                let kind = session_kind.get_untracked();
                                 match action {
                                     ReplayAction::Emit(item) => {
-                                        messages.update(|list| list.push(item));
+                                        write_dto_to_view(item, &kind, &term_handle, job_logs);
                                     }
                                     ReplayAction::NeedResync => {
                                         let cursor = replay_buf.borrow().last_seq();
@@ -247,8 +371,12 @@ pub fn SessionDetailPage() -> impl IntoView {
                             }
                             ServerWsMessage::ReplayEnd { last_seq } => {
                                 let res = replay_buf.borrow_mut().on_replay_end(last_seq);
-                                if !res.flushed.is_empty() {
-                                    messages.update(|list| list.extend(res.flushed));
+                                let kind = session_kind.get_untracked();
+                                for item in res.flushed {
+                                    write_dto_to_view(item, &kind, &term_handle, job_logs);
+                                }
+                                if let Some(h) = term_handle.borrow().as_ref() {
+                                    h.flush();
                                 }
                                 if res.need_resync {
                                     let cursor = replay_buf.borrow().last_seq();
@@ -269,18 +397,19 @@ pub fn SessionDetailPage() -> impl IntoView {
                         }
                     });
                     ws.set_onmessage(Some(cb.as_ref().unchecked_ref()));
-                    closures.borrow_mut().push(Box::new(cb));
+                    ws_closures.borrow_mut().push(Box::new(cb));
                 }
 
-                // onclose -> auto-reconnect dengan exponential backoff selama sesi masih OPEN
+                // onclose -> auto-reconnect exponential backoff selama sesi masih OPEN
                 {
                     let sid = sid.clone();
                     let replay_buf = replay_buf.clone();
                     let active_ws = active_ws.clone();
+                    let term_handle = term_handle.clone();
                     let retry_timer = retry_timer.clone();
                     let retry_attempt = retry_attempt.clone();
                     let disposed = disposed.clone();
-                    let closures_ref = closures.clone();
+                    let ws_closures_ref = ws_closures.clone();
                     let send_ws_cmd = send_ws_cmd.clone();
 
                     let cb = Closure::<dyn FnMut(CloseEvent)>::new(move |_ev: CloseEvent| {
@@ -305,10 +434,11 @@ pub fn SessionDetailPage() -> impl IntoView {
                             let sid = sid.clone();
                             let replay_buf = replay_buf.clone();
                             let active_ws = active_ws.clone();
+                            let term_handle = term_handle.clone();
                             let retry_timer_inner = retry_timer.clone();
                             let retry_attempt = retry_attempt.clone();
                             let disposed = disposed.clone();
-                            let closures_inner = closures_ref.clone();
+                            let ws_closures_inner = ws_closures_ref.clone();
                             let send_ws_cmd = send_ws_cmd.clone();
 
                             let timer_cb = Closure::once(move || {
@@ -317,12 +447,13 @@ pub fn SessionDetailPage() -> impl IntoView {
                                     sid,
                                     replay_buf,
                                     active_ws,
+                                    term_handle,
                                     retry_timer_inner,
                                     retry_attempt,
                                     disposed,
-                                    closures_inner,
+                                    ws_closures_inner,
                                     send_ws_cmd,
-                                    messages,
+                                    job_logs,
                                     session_status,
                                     session_kind,
                                     conn_state,
@@ -341,7 +472,7 @@ pub fn SessionDetailPage() -> impl IntoView {
                         }
                     });
                     ws.set_onclose(Some(cb.as_ref().unchecked_ref()));
-                    closures.borrow_mut().push(Box::new(cb));
+                    ws_closures.borrow_mut().push(Box::new(cb));
                 }
             }
 
@@ -349,12 +480,13 @@ pub fn SessionDetailPage() -> impl IntoView {
                 sid,
                 replay_buf,
                 active_ws.clone(),
+                term_handle.clone(),
                 retry_timer.clone(),
                 retry_attempt,
                 disposed.clone(),
-                closures.clone(),
+                ws_closures.clone(),
                 send_ws_cmd,
-                messages,
+                job_logs,
                 session_status,
                 session_kind,
                 conn_state,
@@ -364,7 +496,9 @@ pub fn SessionDetailPage() -> impl IntoView {
             let disposed_sv = StoredValue::new_local(disposed);
             let retry_timer_sv = StoredValue::new_local(retry_timer);
             let active_ws_sv = StoredValue::new_local(active_ws);
-            let closures_sv = StoredValue::new_local(closures);
+            let term_handle_sv = StoredValue::new_local(term_handle);
+            let ws_closures_sv = StoredValue::new_local(ws_closures);
+            let term_closures_sv = StoredValue::new_local(term_closures);
 
             on_cleanup(move || {
                 disposed_sv.with_value(|d| *d.borrow_mut() = true);
@@ -383,48 +517,41 @@ pub fn SessionDetailPage() -> impl IntoView {
                         let _ = ws.close();
                     }
                 });
-                closures_sv.with_value(|c| c.borrow_mut().clear());
+                term_handle_sv.with_value(|slot| {
+                    if let Some(h) = slot.borrow_mut().take() {
+                        h.dispose();
+                    }
+                });
+                ws_closures_sv.with_value(|c| c.borrow_mut().clear());
+                term_closures_sv.with_value(|c| c.borrow_mut().clear());
             });
         });
     }
 
-    let on_scroll = move |_| {
-        #[cfg(feature = "hydrate")]
-        if let Some(el) = scroll_ref.get() {
-            let distance = el.scroll_height() - el.scroll_top() - el.client_height();
-            stick_to_bottom.set(distance <= 48);
+    let send_key = move |seq: &'static str| {
+        move |_| {
+            #[cfg(feature = "hydrate")]
+            {
+                if let Some(cb) = send_fn.get_untracked() {
+                    cb(seq.to_string());
+                }
+                if let Some(focus) = focus_fn.get_untracked() {
+                    focus();
+                }
+            }
+            #[cfg(not(feature = "hydrate"))]
+            let _ = seq;
         }
     };
 
-    let jump_to_bottom = move |_| {
-        stick_to_bottom.set(true);
+    let focus_terminal = move |_| {
         #[cfg(feature = "hydrate")]
-        if let Some(el) = scroll_ref.get() {
-            el.set_scroll_top(el.scroll_height());
+        if let Some(focus) = focus_fn.get_untracked() {
+            focus();
         }
     };
 
-    let on_send_submit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let text = input_text.get();
-        if text.is_empty() {
-            return;
-        }
-        #[cfg(feature = "hydrate")]
-        if let Some(cb) = send_fn.get_untracked() {
-            cb(format!("{text}\n"));
-            input_text.set(String::new());
-            stick_to_bottom.set(true);
-        }
-    };
-
-    let on_ctrl_c = move |_| {
-        #[cfg(feature = "hydrate")]
-        if let Some(cb) = send_fn.get_untracked() {
-            cb("\x03".to_string());
-        }
-    };
-
+    let is_interactive = move || session_kind.get() == "INTERACTIVE";
     let can_send = move || {
         session_status.get() == "OPEN"
             && session_kind.get() == "INTERACTIVE"
@@ -474,75 +601,59 @@ pub fn SessionDetailPage() -> impl IntoView {
                 })}
 
                 <div class="terminal-wrap card">
-                    <div class="terminal-view" node_ref=scroll_ref on:scroll=on_scroll>
-                        <Show
-                            when=move || messages.with(|m| !m.is_empty())
-                            fallback=|| view! { <div class="muted terminal-empty">"Menunggu output dari proses..."</div> }
-                        >
-                            <For
-                                each=move || messages.get()
-                                key=|m| m.seq
-                                children=|msg| {
-                                    let clean = sanitize_ansi(&msg.content);
-                                    let is_in = msg.direction == "in";
-                                    view! {
-                                        <div class=if is_in { "msg-row msg-in" } else { "msg-row msg-out" }>
-                                            <pre class="msg-content">{clean}</pre>
-                                        </div>
-                                    }
-                                }
-                            />
-                        </Show>
-                    </div>
+                    <div
+                        class=move || if is_interactive() { "xterm-host" } else { "xterm-host hidden" }
+                        node_ref=xterm_host_ref
+                    ></div>
 
-                    <Show when=move || !stick_to_bottom.get()>
-                        <button type="button" class="btn btn-sm jump-btn" on:click=jump_to_bottom>
-                            "Ke bawah"
-                        </button>
+                    <Show when=move || !is_interactive()>
+                        <div class="terminal-view">
+                            <Show
+                                when=move || job_logs.with(|m| !m.is_empty())
+                                fallback=|| view! { <div class="muted terminal-empty">"Menunggu log job..."</div> }
+                            >
+                                <For
+                                    each=move || job_logs.get()
+                                    key=|m| m.seq
+                                    children=|msg| {
+                                        let text = msg.content.unwrap_or_default();
+                                        view! {
+                                            <div class="msg-row msg-out">
+                                                <pre class="msg-content">{text}</pre>
+                                            </div>
+                                        }
+                                    }
+                                />
+                            </Show>
+                        </div>
                     </Show>
                 </div>
 
                 <Show
-                    when=move || session_kind.get() == "INTERACTIVE" && session_status.get() == "OPEN"
+                    when=move || is_interactive() && session_status.get() == "OPEN"
                     fallback=move || view! {
                         <div class="card muted readonly-bar">
-                            {move || if session_kind.get() == "JOB" {
+                            {move || if !is_interactive() {
                                 "Sesi job bersifat read-only."
                             } else {
-                                "Sesi sudah ditutup. Riwayat tetap tersimpan dan bisa dibaca kapan saja."
+                                "Sesi sudah ditutup. Riwayat layar tetap tersimpan dan bisa dibaca kapan saja."
                             }}
                         </div>
                     }
                 >
-                    <form class="input-bar card" on:submit=on_send_submit>
-                        <input
-                            type="text"
-                            class="input input-mono"
-                            placeholder="Ketik perintah lalu Enter..."
-                            prop:value=move || input_text.get()
-                            on:input=move |ev| input_text.set(event_target_value(&ev))
-                            disabled=move || !can_send()
-                            autocomplete="off"
-                            autocapitalize="off"
-                            spellcheck="false"
-                        />
-                        <button
-                            type="button"
-                            class="btn btn-sm"
-                            title="Kirim Ctrl+C"
-                            disabled=move || !can_send()
-                            on:click=on_ctrl_c
-                        >
-                            "Ctrl+C"
-                        </button>
-                        <button
-                            type="submit"
-                            class="btn btn-primary"
-                            disabled=move || !can_send()
-                        >
-                            "Kirim"
-                        </button>
-                    </form>
+                    <div class="key-toolbar card" role="toolbar" aria-label="Tombol bantu terminal">
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=focus_terminal>"Keyboard"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b")>"Esc"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\t")>"Tab"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x03")>"Ctrl+C"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x04")>"Ctrl+D"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x0c")>"Ctrl+L"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[A")>"↑"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[B")>"↓"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[D")>"←"</button>
+                        <button type="button" class="key-btn" disabled=move || !can_send() on:click=send_key("\x1b[C")>"→"</button>
+                        <button type="button" class="key-btn key-btn-accent" disabled=move || !can_send() on:click=send_key("\r")>"Enter"</button>
+                    </div>
                 </Show>
             </div>
         </AppLayout>

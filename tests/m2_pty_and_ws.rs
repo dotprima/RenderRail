@@ -3,6 +3,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{routing::get, Router};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures_util::{SinkExt, StreamExt};
 use http::{header, Request};
 use leptos::config::LeptosOptions;
@@ -47,7 +48,7 @@ fn test_db_url() -> String {
         .unwrap_or_else(|_| "mysql://root:@127.0.0.1:3306/renderrail".to_string())
 }
 
-async fn setup_test_state(broadcast_capacity: usize) -> (AppState, String) {
+async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
     let hash = password::hash_password("test-pass").expect("hash ok");
     let config = Arc::new(AppConfig {
         server: ServerConfig {
@@ -70,12 +71,7 @@ async fn setup_test_state(broadcast_capacity: usize) -> (AppState, String) {
             close_timeout_secs: 2,
         },
         worker: WorkerConfig::default(),
-        pty: PtyConfig {
-            flush_interval_ms: 50,
-            flush_max_bytes: 2048,
-            broadcast_capacity,
-            reader_channel_capacity: 256,
-        },
+        pty,
         cleanup: CleanupConfig::default(),
         auth: AuthSecrets {
             password_hash: hash,
@@ -107,6 +103,20 @@ async fn setup_test_state(broadcast_capacity: usize) -> (AppState, String) {
     (state, cookie_header)
 }
 
+async fn setup_test_state(broadcast_capacity: usize) -> (AppState, String) {
+    setup_test_state_with_pty(PtyConfig {
+        initial_cols: 100,
+        initial_rows: 30,
+        flush_interval_ms: 50,
+        flush_max_bytes: 2048,
+        broadcast_capacity,
+        reader_channel_capacity: 256,
+        max_history_bytes: 4 * 1024 * 1024,
+        replay_max_bytes: 512 * 1024,
+    })
+    .await
+}
+
 async fn spawn_ws_server(state: AppState) -> String {
     let app = Router::new()
         .route("/ws/sessions/{id}", get(routes::ws::session_ws))
@@ -126,8 +136,34 @@ async fn cleanup_session(pool: &sqlx::MySqlPool, session_id: &str) {
         .await;
 }
 
+fn decode_records_raw(rows: &[db::messages::SessionMessageRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in rows {
+        if r.direction == "out" {
+            if let Some(ref p) = r.payload {
+                out.extend_from_slice(p);
+            }
+        }
+    }
+    out
+}
+
+fn decode_dtos_raw(msgs: &[SessionMessageDto]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for m in msgs {
+        if m.direction == "out" {
+            if let Some(ref b64) = m.data_b64 {
+                if let Ok(bytes) = BASE64.decode(b64) {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[tokio::test]
-async fn pty_persists_without_ws_clients_and_monotonic_seq() {
+async fn pty_persists_raw_bytes_without_ws_clients_and_monotonic_seq() {
     let (state, _) = setup_test_state(64).await;
     let session = state
         .sessions
@@ -140,20 +176,26 @@ async fn pty_persists_without_ws_clients_and_monotonic_seq() {
         .get_live(&session.id)
         .expect("live session exists");
 
-    // Tunggu output awal dari dummy_cli tanpa satu pun klien WS terhubung.
     let mut found_ready = false;
+    let mut saw_raw_ansi = false;
     for _ in 0..30 {
         let msgs = db::messages::list_after_seq(&state.db, &session.id, 0, 100)
             .await
             .expect("list messages");
-        let combined: String = msgs.iter().map(|m| sanitize_ansi(&m.content)).collect();
-        if combined.contains("READY") && combined.contains("ANSI_BOOT_OK") {
+        let raw_bytes = decode_records_raw(&msgs);
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let clean = sanitize_ansi(&raw_text);
+        if raw_bytes.windows(2).any(|w| w == b"\x1b[") {
+            saw_raw_ansi = true;
+        }
+        if clean.contains("READY") && clean.contains("ANSI_BOOT_OK") {
             found_ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(found_ready, "Output awal PTY harus tersimpan ke DB meski tanpa klien WS");
+    assert!(saw_raw_ansi, "Escape sequence ANSI mentah harus dipertahankan di kolom payload");
 
     live.send_input("BURST 25\n".into())
         .await
@@ -164,8 +206,9 @@ async fn pty_persists_without_ws_clients_and_monotonic_seq() {
         let msgs = db::messages::list_after_seq(&state.db, &session.id, 0, 500)
             .await
             .expect("list messages");
-        let combined: String = msgs.iter().map(|m| sanitize_ansi(&m.content)).collect();
-        if combined.contains("LINE_24") {
+        let raw_bytes = decode_records_raw(&msgs);
+        let clean = sanitize_ansi(&String::from_utf8_lossy(&raw_bytes));
+        if clean.contains("LINE_24") {
             found_last = true;
             break;
         }
@@ -186,13 +229,73 @@ async fn pty_persists_without_ws_clients_and_monotonic_seq() {
     assert_eq!(refreshed.status, "CLOSED");
     assert!(refreshed.closed_at.is_some());
 
-    // Verifikasi seq monoton ketat 1..=N tanpa lompatan.
     let all = db::messages::list_after_seq(&state.db, &session.id, 0, 1000)
         .await
         .expect("list all");
     assert!(!all.is_empty());
     for (idx, row) in all.iter().enumerate() {
         assert_eq!(row.seq, (idx as u64) + 1, "seq harus monoton tanpa lompatan");
+        assert!(row.payload.is_some(), "sesi interaktif menyimpan byte mentah di payload");
+    }
+
+    cleanup_session(&state.db, &session.id).await;
+}
+
+#[tokio::test]
+async fn history_pruning_caps_stored_bytes_and_preserves_monotonic_seq() {
+    let (state, _) = setup_test_state_with_pty(PtyConfig {
+        initial_cols: 100,
+        initial_rows: 30,
+        flush_interval_ms: 40,
+        flush_max_bytes: 1024,
+        broadcast_capacity: 64,
+        reader_channel_capacity: 256,
+        // Batas ketat 2000 byte agar pemangkasan terpicu saat burst 400 baris (~3.5 KB).
+        max_history_bytes: 2000,
+        replay_max_bytes: 2000,
+    })
+    .await;
+
+    let session = state
+        .sessions
+        .create_interactive_session(Some("m2-prune-test".into()))
+        .await
+        .expect("create session");
+    let live = state.sessions.get_live(&session.id).expect("live");
+
+    live.send_input("BURST 400\n".into())
+        .await
+        .expect("send BURST 400");
+
+    for _ in 0..50 {
+        let msgs = db::messages::list_after_seq(&state.db, &session.id, 0, 1000)
+            .await
+            .expect("list");
+        let clean = sanitize_ansi(&String::from_utf8_lossy(&decode_records_raw(&msgs)));
+        if clean.contains("LINE_399") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    state.sessions.close_session(&session.id).await.expect("close");
+
+    let stored = db::messages::total_stored_bytes(&state.db, &session.id)
+        .await
+        .expect("total bytes");
+    assert!(
+        stored <= 2000,
+        "Total riwayat tersimpan ({stored} byte) harus terpangkas <= max_history_bytes (2000)"
+    );
+
+    let remaining = db::messages::list_after_seq(&state.db, &session.id, 0, 1000)
+        .await
+        .expect("remaining");
+    assert!(!remaining.is_empty());
+    // Setelah pemangkasan, baris tertua yang tersisa memiliki seq > 1 dan tetap monoton ketat.
+    assert!(remaining[0].seq > 1, "Baris terlama seharusnya sudah dipangkas");
+    for w in remaining.windows(2) {
+        assert_eq!(w[1].seq, w[0].seq + 1);
     }
 
     cleanup_session(&state.db, &session.id).await;
@@ -209,7 +312,6 @@ async fn ws_rejects_unauthenticated_and_disallowed_origin() {
     let base_ws = spawn_ws_server(state.clone()).await;
     let url = format!("{base_ws}/ws/sessions/{}", session.id);
 
-    // 1. Tanpa cookie -> 401
     let req_no_auth = Request::builder()
         .uri(&url)
         .header(header::HOST, "127.0.0.1")
@@ -223,7 +325,6 @@ async fn ws_rejects_unauthenticated_and_disallowed_origin() {
     let err = connect_async(req_no_auth).await.expect_err("must reject 401");
     assert!(err.to_string().contains("401"), "expected 401, got {err}");
 
-    // 2. Origin tidak diizinkan -> 403
     let req_bad_origin = Request::builder()
         .uri(&url)
         .header(header::HOST, "127.0.0.1")
@@ -245,7 +346,7 @@ async fn ws_rejects_unauthenticated_and_disallowed_origin() {
 }
 
 #[tokio::test]
-async fn ws_disconnect_keeps_pty_alive_and_reconnect_replays_without_duplicates() {
+async fn ws_resize_disconnect_and_reconnect_replay_without_duplicates() {
     let (state, cookie) = setup_test_state(64).await;
     let session = state
         .sessions
@@ -271,12 +372,16 @@ async fn ws_disconnect_keeps_pty_alive_and_reconnect_replays_without_duplicates(
             .unwrap()
     };
 
-    // Koneksi WS #1
     let (mut ws1, _) = connect_async(build_ws_req(0)).await.expect("ws1 connect");
     let mut replay_buf = ReplayBuffer::new();
     let mut received: Vec<SessionMessageDto> = Vec::new();
 
-    // Kirim input melalui WS #1
+    // Kirim resize lalu input melalui WS #1
+    let resize_json = serde_json::to_string(&ClientWsMessage::Resize { cols: 128, rows: 40 }).unwrap();
+    ws1.send(TungMsg::Text(resize_json.into()))
+        .await
+        .expect("send resize");
+
     let input_json = serde_json::to_string(&ClientWsMessage::Input {
         data: "hello-ws1\n".into(),
     })
@@ -291,14 +396,14 @@ async fn ws_disconnect_keeps_pty_alive_and_reconnect_replays_without_duplicates(
             tokio::time::timeout(Duration::from_millis(200), ws1.next()).await
         {
             apply_server_msg(&txt, &mut replay_buf, &mut received);
-            let combined: String = received.iter().map(|m| sanitize_ansi(&m.content)).collect();
-            if combined.contains("ECHO:hello-ws1") {
+            let clean = sanitize_ansi(&String::from_utf8_lossy(&decode_dtos_raw(&received)));
+            if clean.contains("ECHO:hello-ws1") {
                 break;
             }
         }
     }
-    let combined1: String = received.iter().map(|m| sanitize_ansi(&m.content)).collect();
-    assert!(combined1.contains("ECHO:hello-ws1"), "WS #1 harus menerima ECHO:hello-ws1");
+    let clean1 = sanitize_ansi(&String::from_utf8_lossy(&decode_dtos_raw(&received)));
+    assert!(clean1.contains("ECHO:hello-ws1"), "WS #1 harus menerima ECHO:hello-ws1");
     let seq_before_drop = replay_buf.last_seq();
     assert!(seq_before_drop > 0);
 
@@ -307,14 +412,12 @@ async fn ws_disconnect_keeps_pty_alive_and_reconnect_replays_without_duplicates(
     drop(ws1);
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // Pastikan PTY tetap hidup setelah WS putus!
     let live = state
         .sessions
         .get_live(&session.id)
         .expect("PTY tidak boleh mati saat WS putus");
     assert!(!live.is_closed());
 
-    // Kirim perintah saat tidak ada WS terhubung
     live.send_input("while-offline\n".into())
         .await
         .expect("send offline input");
@@ -331,20 +434,19 @@ async fn ws_disconnect_keeps_pty_alive_and_reconnect_replays_without_duplicates(
             tokio::time::timeout(Duration::from_millis(200), ws2.next()).await
         {
             apply_server_msg(&txt, &mut replay_buf, &mut received);
-            let combined: String = received.iter().map(|m| sanitize_ansi(&m.content)).collect();
-            if combined.contains("ECHO:while-offline") {
+            let clean = sanitize_ansi(&String::from_utf8_lossy(&decode_dtos_raw(&received)));
+            if clean.contains("ECHO:while-offline") {
                 break;
             }
         }
     }
 
-    let combined2: String = received.iter().map(|m| sanitize_ansi(&m.content)).collect();
+    let clean2 = sanitize_ansi(&String::from_utf8_lossy(&decode_dtos_raw(&received)));
     assert!(
-        combined2.contains("ECHO:while-offline"),
+        clean2.contains("ECHO:while-offline"),
         "WS #2 harus menerima pesan terlewat via replay"
     );
 
-    // Pastikan tidak ada seq duplikat dan urutan ketat monoton
     for w in received.windows(2) {
         assert_eq!(w[1].seq, w[0].seq + 1, "seq harus berurutan tanpa duplikat");
     }
@@ -377,8 +479,6 @@ async fn ws_disconnect_keeps_pty_alive_and_reconnect_replays_without_duplicates(
 
 #[tokio::test]
 async fn ws_lag_triggers_resync_without_killing_session() {
-    // broadcast_capacity minimum 32 di LiveSession, jadi kirim >40 input terpisah
-    // tanpa membaca dari WS agar broadcast receiver mengalami Lagged.
     let (state, cookie) = setup_test_state(32).await;
     let session = state
         .sessions
@@ -403,7 +503,6 @@ async fn ws_lag_triggers_resync_without_killing_session() {
     let mut replay_buf = ReplayBuffer::new();
     let mut received: Vec<SessionMessageDto> = Vec::new();
 
-    // Tunggu ReplayEnd awal
     let start_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < start_deadline {
         if let Ok(Some(Ok(TungMsg::Text(txt)))) =
@@ -419,14 +518,12 @@ async fn ws_lag_triggers_resync_without_killing_session() {
         }
     }
 
-    // Banjiri broadcast (>45 pesan terpisah karena tiap Input di-flush langsung) tanpa membaca dari WS.
     let live = state.sessions.get_live(&session.id).expect("live");
     for i in 0..45 {
         live.send_input(format!("lag-{i}\n")).await.expect("send");
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    // Baca dari WS: pastikan klien bisa resync jika lagged dan menerima lag-44 tanpa putus.
     let mut saw_resync = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
@@ -443,21 +540,20 @@ async fn ws_lag_triggers_resync_without_killing_session() {
                 continue;
             }
             apply_server_msg(&txt, &mut replay_buf, &mut received);
-            let combined: String = received.iter().map(|m| sanitize_ansi(&m.content)).collect();
-            if combined.contains("ECHO:lag-44") {
+            let clean = sanitize_ansi(&String::from_utf8_lossy(&decode_dtos_raw(&received)));
+            if clean.contains("ECHO:lag-44") {
                 break;
             }
         }
     }
 
-    // Pastikan sesi masih hidup dan seluruh pesan hingga lag-44 diterima tanpa duplikat seq.
     assert!(
         state.sessions.get_live(&session.id).is_some(),
         "Sesi PTY harus tetap hidup meski WS klien mengalami lag"
     );
-    let combined: String = received.iter().map(|m| sanitize_ansi(&m.content)).collect();
+    let clean = sanitize_ansi(&String::from_utf8_lossy(&decode_dtos_raw(&received)));
     assert!(
-        combined.contains("ECHO:lag-44"),
+        clean.contains("ECHO:lag-44"),
         "Klien harus menerima pesan hingga ECHO:lag-44 (saw_resync={saw_resync})"
     );
     for w in received.windows(2) {
@@ -480,6 +576,7 @@ fn apply_server_msg(
                 seq,
                 direction,
                 content,
+                data_b64,
                 created_at,
                 replay,
             } => {
@@ -487,6 +584,7 @@ fn apply_server_msg(
                     seq,
                     direction,
                     content,
+                    data_b64,
                     created_at,
                 };
                 if let ReplayAction::Emit(item) = replay_buf.on_message(dto, replay) {

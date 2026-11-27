@@ -164,7 +164,14 @@ impl AuthService {
         if self.validate_origin(headers) {
             Ok(())
         } else {
-            Err(AppError::Forbidden("Origin tidak diizinkan".into()))
+            let received = headers
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("<kosong>");
+            tracing::warn!(origin = received, "Header Origin tidak ada di allowed_origins");
+            Err(AppError::Forbidden(format!(
+                "Origin tidak diizinkan ({received})"
+            )))
         }
     }
 
