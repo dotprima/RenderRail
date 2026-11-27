@@ -462,6 +462,10 @@ impl JobWorker {
                     tracing::error!(job_id = %job_id, error = %err, "Gagal update status COMPLETED");
                 } else {
                     tracing::info!(job_id = %job_id, ?output_path, "Job selesai (COMPLETED)");
+                    if job.auto_pin_output {
+                        self.try_auto_pin_output(&job, &work_dir, output_path.as_deref())
+                            .await;
+                    }
                 }
                 false
             }
@@ -473,6 +477,54 @@ impl JobWorker {
                 );
                 self.handle_failure(&job, &reason).await
             }
+        }
+    }
+
+    async fn try_auto_pin_output(
+        &self,
+        job: &JobRecord,
+        project_dir: &Path,
+        output_path: Option<&str>,
+    ) {
+        let (Some(project_id), Some(raw_output)) = (job.project_id, output_path) else {
+            return;
+        };
+        let rel_path = match crate::workspace::rel_path_within_root(project_dir, Path::new(raw_output))
+        {
+            Ok(rel) => rel,
+            Err(err) => {
+                tracing::warn!(
+                    job_id = %job.id,
+                    project_id,
+                    output_path = %raw_output,
+                    error = %err,
+                    "Auto-pin dilewati: output berada di luar folder project atau gagal lolos path jail"
+                );
+                return;
+            }
+        };
+
+        let is_dir = fs::metadata(project_dir.join(&rel_path))
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+
+        if let Err(err) =
+            db::drive::pin_idempotent(&self.db, project_id, &rel_path, is_dir, None).await
+        {
+            tracing::warn!(
+                job_id = %job.id,
+                project_id,
+                rel_path = %rel_path,
+                error = %err,
+                "Gagal auto-pin output job ke Drive"
+            );
+        } else {
+            tracing::info!(
+                job_id = %job.id,
+                project_id,
+                rel_path = %rel_path,
+                "Output job di-pin otomatis ke Drive"
+            );
         }
     }
 

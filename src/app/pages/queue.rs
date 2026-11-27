@@ -26,6 +26,7 @@ pub fn QueuePage() -> impl IntoView {
     let name_input = RwSignal::new(String::new());
     let selected_project = RwSignal::new(String::new());
     let max_attempts_input = RwSignal::new(String::from("3"));
+    let auto_pin_output = RwSignal::new(false);
     let action_error = RwSignal::new(Option::<String>::None);
 
     let system_res = Resource::new(|| (), |_| get_system_status());
@@ -76,17 +77,19 @@ pub fn QueuePage() -> impl IntoView {
     }
 
     let create_action = Action::new(
-        move |(prompt, name, project_id, max_attempts): &(
+        move |(prompt, name, project_id, max_attempts, auto_pin): &(
             String,
             Option<String>,
             Option<u64>,
             Option<u32>,
+            bool,
         )| {
             let prompt = prompt.clone();
             let name = name.clone();
             let project_id = *project_id;
             let max_attempts = *max_attempts;
-            async move { create_job(prompt, name, project_id, max_attempts, None).await }
+            let auto_pin = *auto_pin;
+            async move { create_job(prompt, name, project_id, max_attempts, Some(auto_pin)).await }
         },
     );
 
@@ -108,6 +111,7 @@ pub fn QueuePage() -> impl IntoView {
                     prompt_input.set(String::new());
                     name_input.set(String::new());
                     selected_project.set(String::new());
+                    auto_pin_output.set(false);
                     refresh_tick.update(|v| *v += 1);
                 }
                 Err(err) => action_error.set(Some(clean_error(&err))),
@@ -151,7 +155,8 @@ pub fn QueuePage() -> impl IntoView {
         };
         let project_id = selected_project.get().trim().parse::<u64>().ok();
         let max_att = max_attempts_input.get().trim().parse::<u32>().ok();
-        create_action.dispatch((prompt, name, project_id, max_att));
+        let auto_pin = auto_pin_output.get();
+        create_action.dispatch((prompt, name, project_id, max_att, auto_pin));
     };
 
     view! {
@@ -231,17 +236,28 @@ pub fn QueuePage() -> impl IntoView {
                     />
                 </div>
                 <div class="job-form-footer">
-                    <div class="attempts-field">
-                        <label class="form-label" for="job-attempts">"Maks. percobaan"</label>
-                        <input
-                            id="job-attempts"
-                            type="number"
-                            min="1"
-                            max="10"
-                            class="input input-sm tabular"
-                            prop:value=move || max_attempts_input.get()
-                            on:input=move |ev| max_attempts_input.set(event_target_value(&ev))
-                        />
+                    <div class="job-form-options">
+                        <div class="attempts-field">
+                            <label class="form-label" for="job-attempts">"Maks. percobaan"</label>
+                            <input
+                                id="job-attempts"
+                                type="number"
+                                min="1"
+                                max="10"
+                                class="input input-sm tabular"
+                                prop:value=move || max_attempts_input.get()
+                                on:input=move |ev| max_attempts_input.set(event_target_value(&ev))
+                            />
+                        </div>
+                        <label class="checkbox-field" for="job-auto-pin">
+                            <input
+                                id="job-auto-pin"
+                                type="checkbox"
+                                prop:checked=move || auto_pin_output.get()
+                                on:change=move |ev| auto_pin_output.set(event_target_checked(&ev))
+                            />
+                            <span>"Auto-pin output ke Drive"</span>
+                        </label>
                     </div>
                     <button
                         type="submit"
@@ -341,6 +357,9 @@ fn render_job_card(
                     <span class="badge badge-kind tabular">
                         {format!("Percobaan {}/{}", job.attempts, job.max_attempts)}
                     </span>
+                    {job.auto_pin_output.then(|| view! {
+                        <span class="badge badge-project">"Auto-pin"</span>
+                    })}
                     {duration_label.map(|d| view! { <span class="muted tabular">{d}</span> })}
                 </div>
                 <span class="muted session-meta tabular">{job.created_at} " UTC"</span>

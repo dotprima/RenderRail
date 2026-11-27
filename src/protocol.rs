@@ -108,6 +108,24 @@ pub enum FileWatchServerMsg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveItemDto {
+    pub id: u64,
+    pub project_id: u64,
+    pub project_name: String,
+    pub project_dir_name: String,
+    pub rel_path: String,
+    pub name: String,
+    pub label: Option<String>,
+    pub is_dir: bool,
+    pub missing: bool,
+    pub size_bytes: u64,
+    pub modified_at: Option<String>,
+    pub viewer_kind: String,
+    pub ext: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
     pub id: String,
     pub name: String,

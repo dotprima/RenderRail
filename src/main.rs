@@ -69,7 +69,14 @@ mod server {
 
         let workspace = Arc::new(ProjectWorkspace::new(pool.clone(), &config.workspace.root)?);
         let _ = workspace.reconcile_on_startup().await?;
-        let watchers = Arc::new(ProjectWatcherHub::new(config.workspace.clone()));
+        let watchers = Arc::new(
+            ProjectWatcherHub::new(config.workspace.clone()).with_rename_hook(
+                db::drive::build_watcher_rename_hook(
+                    pool.clone(),
+                    tokio::runtime::Handle::current(),
+                ),
+            ),
+        );
 
         let sessions = Arc::new(SessionManager::new(
             pool.clone(),

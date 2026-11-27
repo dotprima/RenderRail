@@ -1,3 +1,4 @@
+pub mod drive;
 pub mod jobs;
 pub mod messages;
 pub mod projects;

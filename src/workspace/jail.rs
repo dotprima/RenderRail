@@ -160,6 +160,31 @@ pub fn is_within_root(project_root: &Path, candidate: &Path) -> Result<PathBuf, 
     Ok(canon_target)
 }
 
+/// Mengubah `candidate` (absolut atau relatif) menjadi path relatif ber-separator `/` terhadap
+/// `project_root`, setelah memastikan target berada di dalam `project_root` (tanpa symlink escape)
+/// dan lolos validasi path relatif (<= 700 karakter, bebas nama reserved).
+pub fn rel_path_within_root(project_root: &Path, candidate: &Path) -> Result<String, AppError> {
+    let canon_root = canonicalize_root(project_root)?;
+    let canon_target = is_within_root(&canon_root, candidate)?;
+    let stripped = canon_target.strip_prefix(&canon_root).map_err(|_| {
+        AppError::Forbidden("Path berada di luar root project".into())
+    })?;
+
+    let mut segs = Vec::new();
+    for comp in stripped.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if !s.is_empty() {
+            segs.push(s.into_owned());
+        }
+    }
+    if segs.is_empty() {
+        return Err(AppError::BadRequest(
+            "Path menunjuk ke root project, bukan file atau subfolder".into(),
+        ));
+    }
+    validate_relative_path(&segs.join("/"))
+}
+
 fn canonicalize_root(project_root: &Path) -> Result<PathBuf, AppError> {
     fs::canonicalize(project_root).map_err(|e| {
         AppError::NotFound(format!(
