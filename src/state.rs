@@ -1,0 +1,15 @@
+use std::sync::Arc;
+
+use axum::extract::FromRef;
+use leptos::config::LeptosOptions;
+use sqlx::MySqlPool;
+
+use crate::{auth::AuthService, config::AppConfig};
+
+#[derive(Clone, FromRef)]
+pub struct AppState {
+    pub leptos_options: LeptosOptions,
+    pub config: Arc<AppConfig>,
+    pub db: MySqlPool,
+    pub auth: Arc<AuthService>,
+}

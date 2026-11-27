@@ -1,0 +1,10 @@
+/target
+/pkg
+/site
+/output
+.env
+config.toml
+.cargo/config.toml
+*.log
+.DS_Store
+Thumbs.db

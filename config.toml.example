@@ -1,0 +1,51 @@
+[server]
+bind_addr = "127.0.0.1"
+port = 3000
+public_origin = "http://127.0.0.1:3000"
+# Set true di produksi di belakang HTTPS (Caddy/nginx)
+cookie_secure = false
+session_ttl_hours = 168
+max_ws_message_bytes = 65536
+max_prompt_bytes = 32768
+login_rate_limit_per_minute = 10
+
+[database]
+# Override utama via env DATABASE_URL
+url = "mysql://root:@127.0.0.1:3306/renderrail"
+max_connections = 10
+
+[agy]
+binary = "agy"
+working_dir = "."
+# Argumen untuk sesi PTY interaktif manual
+interactive_args = []
+# Argumen untuk job queue headless (-p <prompt> ditambahkan otomatis tanpa shell).
+# Catatan keamanan: flag seperti "--dangerously-skip-permissions" hanya boleh
+# diaktifkan secara eksplisit di sini jika berjalan di working_dir khusus dan user non-root.
+job_args = ["--output-format", "stream-json"]
+# Aktif di Linux/Unix bila fitur tmux diaktifkan
+use_tmux = true
+close_timeout_secs = 5
+
+[worker]
+concurrency = 1
+poll_interval_ms = 1000
+default_max_attempts = 3
+retry_backoff_secs = 5
+output_dir = "./output"
+# Default untuk job: "exit_code". Opsi "prompt_marker" hanya untuk sesi interaktif.
+completion_mode = "exit_code"
+# Cek kedua opsional: pastikan file baru muncul di output_dir dan ukurannya stabil.
+verify_output_file = false
+output_file_stable_ms = 1500
+prompt_marker = ""
+
+[pty]
+flush_interval_ms = 75
+flush_max_bytes = 32768
+broadcast_capacity = 256
+
+[cleanup]
+enabled = false
+retention_days = 30
+interval_hours = 24

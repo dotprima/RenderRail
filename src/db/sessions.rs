@@ -1,0 +1,108 @@
+use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, MySqlPool};
+use uuid::Uuid;
+
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct SessionRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub tmux_name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub closed_at: Option<NaiveDateTime>,
+}
+
+pub async fn create(
+    pool: &MySqlPool,
+    name: &str,
+    kind: &str,
+    tmux_name: Option<&str>,
+) -> Result<SessionRecord, AppError> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sessions (id, name, kind, status, tmux_name) VALUES (?, ?, ?, 'OPEN', ?)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(kind)
+    .bind(tmux_name)
+    .execute(pool)
+    .await?;
+
+    get_by_id(pool, &id)
+        .await?
+        .ok_or_else(|| AppError::Internal("Sesi baru tidak ditemukan setelah insert".into()))
+}
+
+pub async fn get_by_id(pool: &MySqlPool, id: &str) -> Result<Option<SessionRecord>, AppError> {
+    let row = sqlx::query_as::<_, SessionRecord>(
+        "SELECT id, name, kind, status, tmux_name, created_at, closed_at
+         FROM sessions
+         WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn list(
+    pool: &MySqlPool,
+    status_filter: Option<&str>,
+    limit: i64,
+) -> Result<Vec<SessionRecord>, AppError> {
+    let rows = if let Some(status) = status_filter {
+        sqlx::query_as::<_, SessionRecord>(
+            "SELECT id, name, kind, status, tmux_name, created_at, closed_at
+             FROM sessions
+             WHERE status = ?
+             ORDER BY created_at DESC
+             LIMIT ?",
+        )
+        .bind(status)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, SessionRecord>(
+            "SELECT id, name, kind, status, tmux_name, created_at, closed_at
+             FROM sessions
+             ORDER BY created_at DESC
+             LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
+    Ok(rows)
+}
+
+pub async fn update_status(
+    pool: &MySqlPool,
+    id: &str,
+    status: &str,
+    mark_closed: bool,
+) -> Result<u64, AppError> {
+    let res = if mark_closed {
+        sqlx::query(
+            "UPDATE sessions
+             SET status = ?, closed_at = CURRENT_TIMESTAMP(3)
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(id)
+        .execute(pool)
+        .await?
+    } else {
+        sqlx::query("UPDATE sessions SET status = ? WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(pool)
+            .await?
+    };
+    Ok(res.rows_affected())
+}

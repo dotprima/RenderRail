@@ -1,0 +1,294 @@
+use std::{env, fs, net::SocketAddr, path::PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
+    #[serde(default)]
+    pub agy: AgyConfig,
+    #[serde(default)]
+    pub worker: WorkerConfig,
+    #[serde(default)]
+    pub pty: PtyConfig,
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
+    #[serde(skip)]
+    pub auth: AuthSecrets,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub port: u16,
+    pub public_origin: String,
+    pub cookie_secure: bool,
+    pub session_ttl_hours: u64,
+    pub max_ws_message_bytes: usize,
+    pub max_prompt_bytes: usize,
+    pub login_rate_limit_per_minute: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1".to_string(),
+            port: 3000,
+            public_origin: "http://127.0.0.1:3000".to_string(),
+            cookie_secure: false,
+            session_ttl_hours: 168,
+            max_ws_message_bytes: 65_536,
+            max_prompt_bytes: 32_768,
+            login_rate_limit_per_minute: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DatabaseConfig {
+    pub url: String,
+    pub max_connections: u32,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            max_connections: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AgyConfig {
+    pub binary: String,
+    pub working_dir: PathBuf,
+    pub interactive_args: Vec<String>,
+    pub job_args: Vec<String>,
+    pub use_tmux: bool,
+    pub close_timeout_secs: u64,
+}
+
+impl Default for AgyConfig {
+    fn default() -> Self {
+        Self {
+            binary: "agy".to_string(),
+            working_dir: PathBuf::from("."),
+            interactive_args: Vec::new(),
+            job_args: vec!["--output-format".to_string(), "stream-json".to_string()],
+            use_tmux: true,
+            close_timeout_secs: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WorkerConfig {
+    pub concurrency: usize,
+    pub poll_interval_ms: u64,
+    pub default_max_attempts: u32,
+    pub retry_backoff_secs: u64,
+    pub output_dir: PathBuf,
+    pub completion_mode: CompletionMode,
+    pub verify_output_file: bool,
+    pub output_file_stable_ms: u64,
+    pub prompt_marker: String,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: 1,
+            poll_interval_ms: 1000,
+            default_max_attempts: 3,
+            retry_backoff_secs: 5,
+            output_dir: PathBuf::from("./output"),
+            completion_mode: CompletionMode::ExitCode,
+            verify_output_file: false,
+            output_file_stable_ms: 1500,
+            prompt_marker: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionMode {
+    ExitCode,
+    PromptMarker,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PtyConfig {
+    pub flush_interval_ms: u64,
+    pub flush_max_bytes: usize,
+    pub broadcast_capacity: usize,
+}
+
+impl Default for PtyConfig {
+    fn default() -> Self {
+        Self {
+            flush_interval_ms: 75,
+            flush_max_bytes: 32_768,
+            broadcast_capacity: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CleanupConfig {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub interval_hours: u64,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: 30,
+            interval_hours: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuthSecrets {
+    pub password_hash: String,
+    pub session_secret: String,
+}
+
+impl AppConfig {
+    pub fn load() -> Result<Self, AppError> {
+        let config_path = env::var("RENDERRAIL_CONFIG").unwrap_or_else(|_| "config.toml".into());
+        let mut cfg: AppConfig = if PathBuf::from(&config_path).exists() {
+            let raw = fs::read_to_string(&config_path).map_err(|e| {
+                AppError::Config(format!("Gagal membaca {config_path}: {e}"))
+            })?;
+            toml::from_str(&raw).map_err(|e| {
+                AppError::Config(format!("Gagal parsing {config_path}: {e}"))
+            })?
+        } else {
+            AppConfig {
+                server: ServerConfig::default(),
+                database: DatabaseConfig::default(),
+                agy: AgyConfig::default(),
+                worker: WorkerConfig::default(),
+                pty: PtyConfig::default(),
+                cleanup: CleanupConfig::default(),
+                auth: AuthSecrets::default(),
+            }
+        };
+
+        cfg.apply_env_overrides()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn apply_env_overrides(&mut self) -> Result<(), AppError> {
+        if let Ok(v) = env::var("DATABASE_URL") {
+            if !v.trim().is_empty() {
+                self.database.url = v;
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_BIND_ADDR") {
+            if !v.trim().is_empty() {
+                self.server.bind_addr = v;
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_PORT") {
+            self.server.port = v
+                .parse()
+                .map_err(|_| AppError::Config("RENDERRAIL_PORT harus angka port valid".into()))?;
+        }
+        if let Ok(v) = env::var("RENDERRAIL_PUBLIC_ORIGIN") {
+            if !v.trim().is_empty() {
+                self.server.public_origin = v;
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_COOKIE_SECURE") {
+            self.server.cookie_secure = parse_bool(&v, "RENDERRAIL_COOKIE_SECURE")?;
+        }
+        if let Ok(v) = env::var("RENDERRAIL_AGY_BINARY") {
+            if !v.trim().is_empty() {
+                self.agy.binary = v;
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_WORKING_DIR") {
+            if !v.trim().is_empty() {
+                self.agy.working_dir = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_OUTPUT_DIR") {
+            if !v.trim().is_empty() {
+                self.worker.output_dir = PathBuf::from(v);
+            }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_CONCURRENCY") {
+            self.worker.concurrency = v.parse().map_err(|_| {
+                AppError::Config("RENDERRAIL_CONCURRENCY harus angka positif".into())
+            })?;
+        }
+
+        self.auth.password_hash = env::var("RENDERRAIL_PASSWORD_HASH").unwrap_or_default();
+        self.auth.session_secret = env::var("RENDERRAIL_SESSION_SECRET").unwrap_or_default();
+
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), AppError> {
+        if self.database.url.trim().is_empty() {
+            return Err(AppError::Config(
+                "DATABASE_URL wajib diisi via environment atau config.toml".into(),
+            ));
+        }
+        if self.auth.password_hash.trim().is_empty() {
+            return Err(AppError::Config(
+                "RENDERRAIL_PASSWORD_HASH wajib diisi. Generate dengan: renderrail hash-password"
+                    .into(),
+            ));
+        }
+        if self.auth.session_secret.len() < 32 {
+            return Err(AppError::Config(
+                "RENDERRAIL_SESSION_SECRET wajib minimal 32 karakter".into(),
+            ));
+        }
+        if self.worker.concurrency == 0 {
+            return Err(AppError::Config(
+                "worker.concurrency minimal 1".into(),
+            ));
+        }
+        if self.server.login_rate_limit_per_minute == 0 {
+            return Err(AppError::Config(
+                "server.login_rate_limit_per_minute minimal 1".into(),
+            ));
+        }
+        let _ = self.socket_addr()?;
+        Ok(())
+    }
+
+    pub fn socket_addr(&self) -> Result<SocketAddr, AppError> {
+        format!("{}:{}", self.server.bind_addr, self.server.port)
+            .parse()
+            .map_err(|e| AppError::Config(format!("Alamat bind tidak valid: {e}")))
+    }
+}
+
+fn parse_bool(raw: &str, name: &str) -> Result<bool, AppError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(AppError::Config(format!("{name} harus true atau false"))),
+    }
+}
