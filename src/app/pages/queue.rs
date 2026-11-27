@@ -2,7 +2,14 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 
 use crate::{
-    app::layout::AppLayout,
+    app::{
+        components::{
+            badges::StatusBadge,
+            icons::IconRefresh,
+            states::{AlertBanner, EmptyState, ListSkeleton},
+        },
+        layout::AppLayout,
+    },
     protocol::JobDto,
     server_fns::jobs::{cancel_job, create_job, list_jobs, retry_job},
 };
@@ -123,16 +130,18 @@ pub fn QueuePage() -> impl IntoView {
     };
 
     view! {
-        <AppLayout>
+        <AppLayout page_title="Antrean">
             <div class="page-header">
                 <div>
                     <h1 class="page-title">"Antrean Job"</h1>
-                    <p class="muted">"Setiap job dijalankan sebagai proses agy headless tersendiri secara berurutan."</p>
+                    <p class="page-subtitle">
+                        "Setiap job dijalankan sebagai proses agy headless tersendiri secara berurutan."
+                    </p>
                 </div>
             </div>
 
             {move || action_error.get().map(|msg| view! {
-                <div class="alert alert-error" role="alert">{msg}</div>
+                <AlertBanner message=msg variant="error"/>
             })}
 
             <form class="card job-form" on:submit=on_submit>
@@ -156,7 +165,7 @@ pub fn QueuePage() -> impl IntoView {
                             type="number"
                             min="1"
                             max="10"
-                            class="input input-sm"
+                            class="input input-sm tabular"
                             prop:value=move || max_attempts_input.get()
                             on:input=move |ev| max_attempts_input.set(event_target_value(&ev))
                         />
@@ -186,17 +195,21 @@ pub fn QueuePage() -> impl IntoView {
                 }).collect_view()}
                 <button
                     type="button"
-                    class="chip"
+                    class="chip chip-refresh"
                     on:click=move |_| refresh_tick.update(|v| *v += 1)
                 >
-                    "Muat ulang"
+                    <IconRefresh/>
+                    <span>"Muat ulang"</span>
                 </button>
             </div>
 
-            <Suspense fallback=|| view! { <div class="card muted">"Memuat daftar job..."</div> }>
+            <Suspense fallback=|| view! { <ListSkeleton rows=3/> }>
                 {move || match jobs_res.get() {
                     Some(Ok(list)) if list.is_empty() => view! {
-                        <div class="card muted">"Belum ada job pada filter ini."</div>
+                        <EmptyState
+                            title="Antrean kosong"
+                            description="Belum ada job untuk filter status ini. Tambahkan prompt baru di atas untuk memulai pemrosesan."
+                        />
                     }.into_any(),
                     Some(Ok(list)) => view! {
                         <div class="job-list">
@@ -204,9 +217,9 @@ pub fn QueuePage() -> impl IntoView {
                         </div>
                     }.into_any(),
                     Some(Err(err)) => view! {
-                        <div class="alert alert-error">{clean_error(&err)}</div>
+                        <AlertBanner message=clean_error(&err) variant="error"/>
                     }.into_any(),
-                    None => view! { <div class="card muted">"Memuat..."</div> }.into_any(),
+                    None => view! { <ListSkeleton rows=3/> }.into_any(),
                 }}
             </Suspense>
         </AppLayout>
@@ -218,13 +231,7 @@ fn render_job_card(
     cancel_action: Action<String, Result<(), ServerFnError>>,
     retry_action: Action<String, Result<(), ServerFnError>>,
 ) -> impl IntoView {
-    let badge_class = match job.status.as_str() {
-        "COMPLETED" => "badge badge-completed",
-        "PROCESSING" | "PENDING" => "badge badge-processing",
-        "CANCELLED" => "badge badge-neutral",
-        _ => "badge badge-failed",
-    };
-
+    let status_val = job.status.clone();
     let can_cancel = matches!(job.status.as_str(), "PENDING" | "PROCESSING");
     let can_retry = matches!(job.status.as_str(), "FAILED" | "CANCELLED");
     let can_download = job.status == "COMPLETED" && job.has_output;
@@ -242,16 +249,16 @@ fn render_job_card(
     let log_href = job.session_id.as_ref().map(|sid| format!("/sessions/{sid}"));
 
     view! {
-        <div class="card job-card">
+        <article class="card job-card">
             <div class="job-card-top">
                 <div class="job-badges">
-                    <span class=badge_class>{job.status}</span>
-                    <span class="badge badge-neutral">
+                    <StatusBadge status=Signal::derive(move || status_val.clone())/>
+                    <span class="badge badge-kind tabular">
                         {format!("Percobaan {}/{}", job.attempts, job.max_attempts)}
                     </span>
-                    {duration_label.map(|d| view! { <span class="muted">{d}</span> })}
+                    {duration_label.map(|d| view! { <span class="muted tabular">{d}</span> })}
                 </div>
-                <span class="muted session-meta">{job.created_at} " UTC"</span>
+                <span class="muted session-meta tabular">{job.created_at} " UTC"</span>
             </div>
 
             <p class="job-prompt">{job.prompt}</p>
@@ -290,7 +297,7 @@ fn render_job_card(
                     </button>
                 })}
             </div>
-        </div>
+        </article>
     }
 }
 

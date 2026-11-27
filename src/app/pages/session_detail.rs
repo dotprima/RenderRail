@@ -2,7 +2,14 @@ use leptos::prelude::*;
 use leptos_router::{components::A, hooks::use_params_map};
 
 use crate::{
-    app::layout::AppLayout,
+    app::{
+        components::{
+            badges::StatusBadge,
+            icons::IconArrowLeft,
+            states::AlertBanner,
+        },
+        layout::{AppLayout, HeaderConnBadge, HeaderConnTone, ShellConnectionContext},
+    },
     protocol::SessionMessageDto,
     server_fns::sessions::{close_session, get_session},
 };
@@ -20,17 +27,17 @@ impl ConnState {
     fn label(self) -> &'static str {
         match self {
             ConnState::Connecting => "Menyambung...",
-            ConnState::Connected => "Terhubung",
+            ConnState::Connected => "WS Terhubung",
             ConnState::Reconnecting => "Menyambung ulang...",
-            ConnState::Disconnected => "Terputus",
+            ConnState::Disconnected => "WS Terputus",
         }
     }
 
-    fn css_class(self) -> &'static str {
+    fn tone(self) -> HeaderConnTone {
         match self {
-            ConnState::Connected => "conn-pill conn-ok",
-            ConnState::Connecting | ConnState::Reconnecting => "conn-pill conn-warn",
-            ConnState::Disconnected => "conn-pill conn-err",
+            ConnState::Connected => HeaderConnTone::Ok,
+            ConnState::Connecting | ConnState::Reconnecting => HeaderConnTone::Warn,
+            ConnState::Disconnected => HeaderConnTone::Err,
         }
     }
 }
@@ -76,6 +83,7 @@ mod xterm_ffi {
 pub fn SessionDetailPage() -> impl IntoView {
     let params = use_params_map();
     let session_id = move || params.read().get("id").unwrap_or_default();
+    let shell_conn = use_context::<ShellConnectionContext>();
 
     let session_status = RwSignal::new(String::from("OPEN"));
     let session_kind = RwSignal::new(String::from("INTERACTIVE"));
@@ -92,6 +100,23 @@ pub fn SessionDetailPage() -> impl IntoView {
     #[cfg(feature = "hydrate")]
     let focus_fn: RwSignal<Option<std::rc::Rc<dyn Fn()>>, LocalStorage> =
         RwSignal::new_local(None);
+
+    // Sinkronkan status koneksi WS sesi ke header AppShell.
+    Effect::new(move |_| {
+        if let Some(ctx) = shell_conn {
+            let st = conn_state.get();
+            ctx.0.set(Some(HeaderConnBadge {
+                label: st.label().to_string(),
+                tone: st.tone(),
+            }));
+        }
+    });
+
+    on_cleanup(move || {
+        if let Some(ctx) = shell_conn {
+            ctx.0.set(None);
+        }
+    });
 
     let session_res = Resource::new(session_id, |id| async move {
         if id.is_empty() {
@@ -167,7 +192,6 @@ pub fn SessionDetailPage() -> impl IntoView {
                 })
             };
 
-            // Mount xterm.js untuk sesi interaktif.
             {
                 let on_input_cb = {
                     let send_ws_cmd = send_ws_cmd.clone();
@@ -240,8 +264,7 @@ pub fn SessionDetailPage() -> impl IntoView {
                 term_handle: &Rc<RefCell<Option<xterm_ffi::TermHandle>>>,
                 job_logs: RwSignal<Vec<SessionMessageDto>>,
             ) {
-                if kind == "INTERACTIVE" {
-                    // Hanya tulis stream `out` dari PTY ke xterm agar input tidak ter-echo ganda saat replay.
+                if kind == "INTERACTIVE" || kind == "INSTALL" {
                     if item.direction == "out" {
                         if let Some(b64) = item.data_b64.as_deref() {
                             if let Some(h) = term_handle.borrow().as_ref() {
@@ -297,7 +320,6 @@ pub fn SessionDetailPage() -> impl IntoView {
                 *active_ws.borrow_mut() = Some(ws.clone());
                 ws_closures.borrow_mut().clear();
 
-                // onopen: langsung kirim ukuran terminal klien agar PTY menyesuaikan viewport
                 {
                     let retry_attempt = retry_attempt.clone();
                     let term_handle = term_handle.clone();
@@ -313,7 +335,6 @@ pub fn SessionDetailPage() -> impl IntoView {
                     ws_closures.borrow_mut().push(Box::new(cb));
                 }
 
-                // onmessage
                 {
                     let replay_buf = replay_buf.clone();
                     let term_handle = term_handle.clone();
@@ -333,7 +354,6 @@ pub fn SessionDetailPage() -> impl IntoView {
                             } => {
                                 session_status.set(status);
                                 session_kind.set(kind);
-                                // Jika server memulai ulang dari seq 0 sementara klien belum punya baseline, bersihkan layar.
                                 if from_seq == 0 && replay_buf.borrow().last_seq() == 0 {
                                     if let Some(h) = term_handle.borrow().as_ref() {
                                         h.reset();
@@ -400,7 +420,6 @@ pub fn SessionDetailPage() -> impl IntoView {
                     ws_closures.borrow_mut().push(Box::new(cb));
                 }
 
-                // onclose -> auto-reconnect exponential backoff selama sesi masih OPEN
                 {
                     let sid = sid.clone();
                     let replay_buf = replay_buf.clone();
@@ -551,6 +570,7 @@ pub fn SessionDetailPage() -> impl IntoView {
         }
     };
 
+    let uses_xterm = move || matches!(session_kind.get().as_str(), "INTERACTIVE" | "INSTALL");
     let is_interactive = move || session_kind.get() == "INTERACTIVE";
     let can_send = move || {
         session_status.get() == "OPEN"
@@ -559,30 +579,24 @@ pub fn SessionDetailPage() -> impl IntoView {
     };
 
     view! {
-        <AppLayout>
+        <AppLayout page_title="Detail Sesi" full_bleed=true>
             <div class="detail-shell">
                 <div class="detail-header card">
                     <div class="detail-title-group">
-                        <A href="/sessions" attr:class="back-link">"← Sesi"</A>
-                        <Suspense fallback=|| view! { <h1 class="page-title">"Memuat..."</h1> }>
+                        <A href="/sessions" attr:class="back-link">
+                            <IconArrowLeft/>
+                            <span>"Sesi"</span>
+                        </A>
+                        <Suspense fallback=|| view! { <h1 class="detail-title">"Memuat..."</h1> }>
                             {move || match session_res.get() {
-                                Some(Ok(sess)) => view! { <h1 class="page-title">{sess.name}</h1> }.into_any(),
-                                Some(Err(err)) => view! { <h1 class="page-title">{err.to_string()}</h1> }.into_any(),
-                                None => view! { <h1 class="page-title">"Sesi"</h1> }.into_any(),
+                                Some(Ok(sess)) => view! { <h1 class="detail-title">{sess.name}</h1> }.into_any(),
+                                Some(Err(err)) => view! { <h1 class="detail-title">{err.to_string()}</h1> }.into_any(),
+                                None => view! { <h1 class="detail-title">"Sesi"</h1> }.into_any(),
                             }}
                         </Suspense>
                     </div>
                     <div class="detail-controls">
-                        <span class=move || match session_status.get().as_str() {
-                            "OPEN" => "badge badge-open",
-                            "DISCONNECTED" => "badge badge-disconnected",
-                            _ => "badge badge-closed",
-                        }>
-                            {move || session_status.get()}
-                        </span>
-                        <span class=move || conn_state.get().css_class()>
-                            {move || conn_state.get().label()}
-                        </span>
+                        <StatusBadge status=Signal::derive(move || session_status.get())/>
                         <Show when=move || session_status.get() == "OPEN">
                             <button
                                 type="button"
@@ -597,20 +611,20 @@ pub fn SessionDetailPage() -> impl IntoView {
                 </div>
 
                 {move || ws_error.get().map(|err| view! {
-                    <div class="alert alert-error" role="alert">{err}</div>
+                    <AlertBanner message=err variant="error"/>
                 })}
 
                 <div class="terminal-wrap card">
                     <div
-                        class=move || if is_interactive() { "xterm-host" } else { "xterm-host hidden" }
+                        class=move || if uses_xterm() { "xterm-host" } else { "xterm-host hidden" }
                         node_ref=xterm_host_ref
                     ></div>
 
-                    <Show when=move || !is_interactive()>
+                    <Show when=move || !uses_xterm()>
                         <div class="terminal-view">
                             <Show
                                 when=move || job_logs.with(|m| !m.is_empty())
-                                fallback=|| view! { <div class="muted terminal-empty">"Menunggu log job..."</div> }
+                                fallback=|| view! { <div class="terminal-empty">"Menunggu log job..."</div> }
                             >
                                 <For
                                     each=move || job_logs.get()
@@ -618,7 +632,7 @@ pub fn SessionDetailPage() -> impl IntoView {
                                     children=|msg| {
                                         let text = msg.content.unwrap_or_default();
                                         view! {
-                                            <div class="msg-row msg-out">
+                                            <div class="msg-row">
                                                 <pre class="msg-content">{text}</pre>
                                             </div>
                                         }
@@ -634,7 +648,7 @@ pub fn SessionDetailPage() -> impl IntoView {
                     fallback=move || view! {
                         <div class="card muted readonly-bar">
                             {move || if !is_interactive() {
-                                "Sesi job bersifat read-only."
+                                "Sesi ini bersifat read-only."
                             } else {
                                 "Sesi sudah ditutup. Riwayat layar tetap tersimpan dan bisa dibaca kapan saja."
                             }}

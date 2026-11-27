@@ -1,7 +1,13 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 
-use crate::{app::AuthRefresh, server_fns::auth::Login};
+use crate::{
+    app::{
+        components::{icons::IconBrandMark, shell::ThemeToggleButton, states::AlertBanner},
+        AuthRefresh,
+    },
+    server_fns::auth::Login,
+};
 
 #[component]
 pub fn LoginPage() -> impl IntoView {
@@ -29,25 +35,33 @@ pub fn LoginPage() -> impl IntoView {
     };
 
     view! {
-        <div class="auth-wrap">
-            <div class="card">
-                <div class="page-header">
-                    <h1 class="page-title">"RenderRail"</h1>
+        <div class="auth-page">
+            <div class="auth-theme-corner">
+                <ThemeToggleButton compact=true/>
+            </div>
+
+            <main class="auth-card">
+                <div class="auth-brand-row">
+                    <IconBrandMark/>
+                    <h1 class="auth-title">"RenderRail"</h1>
                 </div>
-                <p class="muted">"Masuk dengan password server untuk mengakses kontrol sesi dan antrean."</p>
+                <p class="auth-desc">
+                    "Masuk dengan password server untuk mengakses sesi terminal, antrean video, dan workspace project."
+                </p>
 
                 {move || error_message().map(|msg| view! {
-                    <div class="alert alert-error" role="alert">{msg}</div>
+                    <AlertBanner message=msg variant="error"/>
                 })}
 
                 <ActionForm action=login_action>
                     <div class="form-group">
-                        <label class="form-label" for="password">"Password"</label>
+                        <label class="form-label" for="password">"Password Server"</label>
                         <input
                             id="password"
                             name="password"
                             type="password"
                             class="input"
+                            placeholder="Masukkan password..."
                             autocomplete="current-password"
                             required
                         />
@@ -60,7 +74,7 @@ pub fn LoginPage() -> impl IntoView {
                         {move || if login_action.pending().get() { "Memverifikasi..." } else { "Masuk" }}
                     </button>
                 </ActionForm>
-            </div>
+            </main>
         </div>
     }
 }

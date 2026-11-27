@@ -332,6 +332,7 @@ pub struct ParsedStreamEvent {
 }
 
 /// Parse satu baris NDJSON `stream-json` dari `agy` untuk mengekstrak path output atau pesan error.
+/// Mendukung format aktual `agy` (`{"event":"step_update"| "result", ...}`) maupun format generik (`{"type":...}`).
 pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -343,12 +344,83 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
 
     let mut out = ParsedStreamEvent::default();
 
+    // 1. Format top-level langsung (generik / dummy_cli)
     for key in ["output_path", "file_path", "video_path"] {
         if let Some(s) = val.get(key).and_then(Value::as_str) {
             if !s.trim().is_empty() {
                 out.output_path = Some(s.trim().to_string());
                 break;
             }
+        }
+    }
+
+    // 2. Format aktual `agy 1.5+` berbasis kolom `"event"`
+    if let Some(event) = val.get("event").and_then(Value::as_str) {
+        match event {
+            "step_update" => {
+                if let Some(su) = val.get("step_update") {
+                    let is_done = su
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .map(|s| s.eq_ignore_ascii_case("DONE"))
+                        .unwrap_or(false);
+                    let tool_name = su
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let is_write_tool = matches!(
+                        tool_name,
+                        "write_file" | "write_to_file" | "replace_file_content"
+                    );
+                    if is_done && is_write_tool {
+                        if let Some(params) = su.pointer("/tool_info/parameters") {
+                            for key in ["Path", "path", "TargetFile", "output_path", "file_path"] {
+                                if let Some(p) = params.get(key).and_then(Value::as_str) {
+                                    if !p.trim().is_empty() {
+                                        out.output_path = Some(p.trim().to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "result" => {
+                if let Some(res) = val.get("result") {
+                    for key in ["output_path", "file_path", "video_path"] {
+                        if let Some(p) = res.get(key).and_then(Value::as_str) {
+                            if !p.trim().is_empty() {
+                                out.output_path = Some(p.trim().to_string());
+                                break;
+                            }
+                        }
+                    }
+                    let status_err = res
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(|s| s.eq_ignore_ascii_case("ERROR"))
+                        .unwrap_or(false);
+                    let finished_err = res
+                        .get("finished_reason")
+                        .and_then(Value::as_str)
+                        .map(|s| s.eq_ignore_ascii_case("error"))
+                        .unwrap_or(false);
+                    if status_err || finished_err {
+                        for key in ["error", "message", "detail"] {
+                            if let Some(msg) = res.get(key).and_then(Value::as_str) {
+                                if !msg.trim().is_empty() {
+                                    // Ambil baris pertama agar pesan ringkas dan mudah dibaca di UI.
+                                    let first_line = msg.lines().next().unwrap_or(msg).trim();
+                                    out.error_message = Some(first_line.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -359,7 +431,7 @@ pub fn parse_stream_json_line(line: &str) -> ParsedStreamEvent {
         .unwrap_or(false)
         || val.get("is_error").and_then(Value::as_bool).unwrap_or(false);
 
-    if is_err_type {
+    if is_err_type && out.error_message.is_none() {
         for key in ["message", "error", "detail"] {
             if let Some(s) = val.get(key).and_then(Value::as_str) {
                 if !s.trim().is_empty() {
@@ -385,6 +457,18 @@ mod tests {
 
         let ev2 = parse_stream_json_line(r#"{"type":"error","message":"quota exceeded"}"#);
         assert_eq!(ev2.error_message.as_deref(), Some("quota exceeded"));
+
+        // Format aktual agy 1.5.18: step_update write_file & result ERROR
+        let ev3 = parse_stream_json_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"C:\\tmp\\probe_out.txt"}}}}"#,
+        );
+        assert_eq!(ev3.output_path.as_deref(), Some(r"C:\tmp\probe_out.txt"));
+        assert!(ev3.error_message.is_none());
+
+        let ev4 = parse_stream_json_line(
+            r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection\nAvailable models:","finished_reason":"error"}}"#,
+        );
+        assert_eq!(ev4.error_message.as_deref(), Some("invalid model selection"));
     }
 
     #[test]

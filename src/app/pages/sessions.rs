@@ -2,7 +2,14 @@ use leptos::prelude::*;
 use leptos_router::{components::A, hooks::use_navigate};
 
 use crate::{
-    app::layout::AppLayout,
+    app::{
+        components::{
+            badges::{KindBadge, StatusBadge},
+            icons::IconRefresh,
+            states::{AlertBanner, EmptyState, ListSkeleton},
+        },
+        layout::AppLayout,
+    },
     protocol::SessionDto,
     server_fns::sessions::{close_session, create_session, list_sessions},
 };
@@ -75,22 +82,25 @@ pub fn SessionsPage() -> impl IntoView {
     };
 
     view! {
-        <AppLayout>
+        <AppLayout page_title="Sesi">
             <div class="page-header">
                 <div>
-                    <h1 class="page-title">"Sesi"</h1>
-                    <p class="muted">"Sesi berjalan di latar belakang server dan tetap hidup meski browser ditutup."</p>
+                    <h1 class="page-title">"Sesi Terminal"</h1>
+                    <p class="page-subtitle">
+                        "Sesi PTY berjalan persisten di server dan tetap aktif meski tab browser ditutup."
+                    </p>
                 </div>
             </div>
 
             {move || action_error.get().map(|msg| view! {
-                <div class="alert alert-error" role="alert">{msg}</div>
+                <AlertBanner message=msg variant="error"/>
             })}
 
             <form class="card create-bar" on:submit=on_create>
                 <input
                     type="text"
                     class="input"
+                    aria-label="Nama sesi"
                     placeholder="Nama sesi (opsional)"
                     prop:value=move || new_name.get()
                     on:input=move |ev| new_name.set(event_target_value(&ev))
@@ -101,7 +111,7 @@ pub fn SessionsPage() -> impl IntoView {
                     class="btn btn-primary"
                     disabled=move || create_action.pending().get()
                 >
-                    {move || if create_action.pending().get() { "Membuat..." } else { "Sesi Baru" }}
+                    {move || if create_action.pending().get() { "Membuat..." } else { "Mulai Sesi Baru" }}
                 </button>
             </form>
 
@@ -123,17 +133,21 @@ pub fn SessionsPage() -> impl IntoView {
                 }).collect_view()}
                 <button
                     type="button"
-                    class="chip"
+                    class="chip chip-refresh"
                     on:click=move |_| refresh_tick.update(|v| *v += 1)
                 >
-                    "Muat ulang"
+                    <IconRefresh/>
+                    <span>"Muat ulang"</span>
                 </button>
             </div>
 
-            <Suspense fallback=|| view! { <div class="card muted">"Memuat daftar sesi..."</div> }>
+            <Suspense fallback=|| view! { <ListSkeleton rows=3/> }>
                 {move || match sessions_res.get() {
                     Some(Ok(list)) if list.is_empty() => view! {
-                        <div class="card muted">"Belum ada sesi untuk filter ini."</div>
+                        <EmptyState
+                            title="Belum ada sesi"
+                            description="Buat sesi baru di atas untuk menjalankan Antigravity CLI secara interaktif dari browser."
+                        />
                     }.into_any(),
                     Some(Ok(list)) => view! {
                         <div class="session-list">
@@ -141,9 +155,9 @@ pub fn SessionsPage() -> impl IntoView {
                         </div>
                     }.into_any(),
                     Some(Err(err)) => view! {
-                        <div class="alert alert-error">{clean_error(&err)}</div>
+                        <AlertBanner message=clean_error(&err) variant="error"/>
                     }.into_any(),
-                    None => view! { <div class="card muted">"Memuat..."</div> }.into_any(),
+                    None => view! { <ListSkeleton rows=3/> }.into_any(),
                 }}
             </Suspense>
         </AppLayout>
@@ -155,33 +169,29 @@ fn render_session_card(
     close_action: Action<String, Result<(), ServerFnError>>,
 ) -> impl IntoView {
     let is_open = session.status == "OPEN";
-    let status_class = match session.status.as_str() {
-        "OPEN" => "badge badge-open",
-        "DISCONNECTED" => "badge badge-disconnected",
-        _ => "badge badge-closed",
-    };
+    let status_val = session.status.clone();
     let detail_href = format!("/sessions/{}", session.id);
     let close_id = session.id.clone();
 
     view! {
-        <div class="card session-card">
+        <article class="card session-card">
             <div class="session-card-main">
                 <div class="session-card-title-row">
                     <A href=detail_href.clone() attr:class="session-name">{session.name}</A>
-                    <span class=status_class>{session.status}</span>
-                    <span class="badge badge-neutral">{session.kind}</span>
+                    <StatusBadge status=Signal::derive(move || status_val.clone())/>
+                    <KindBadge kind=session.kind/>
                 </div>
-                <div class="muted session-meta">
-                    <span>"Dibuat: " {session.created_at} " UTC"</span>
-                    {session.closed_at.map(|c| view! { <span>" · Ditutup: " {c} " UTC"</span> })}
+                <div class="muted session-meta tabular">
+                    <span>"Dibuat " {session.created_at} " UTC"</span>
+                    {session.closed_at.map(|c| view! { <span>" · Ditutup " {c} " UTC"</span> })}
                 </div>
             </div>
             <div class="session-card-actions">
-                <A href=detail_href attr:class="btn">"Buka"</A>
+                <A href=detail_href attr:class="btn btn-sm">"Buka"</A>
                 {is_open.then(move || view! {
                     <button
                         type="button"
-                        class="btn btn-danger"
+                        class="btn btn-danger btn-sm"
                         disabled=move || close_action.pending().get()
                         on:click=move |_| { close_action.dispatch(close_id.clone()); }
                     >
@@ -189,7 +199,7 @@ fn render_session_card(
                     </button>
                 })}
             </div>
-        </div>
+        </article>
     }
 }
 
