@@ -29,12 +29,18 @@ job_args = ["--output-format", "stream-json"]
 # Aktif di Linux/Unix bila fitur tmux diaktifkan
 use_tmux = true
 close_timeout_secs = 5
+# Cek login agy non-interaktif saat startup (set true hanya untuk dev/test tanpa login agy)
+skip_auth_check = false
+auth_check_args = ["models"]
+auth_check_timeout_secs = 10
 
 [worker]
 concurrency = 1
 poll_interval_ms = 1000
 default_max_attempts = 3
 retry_backoff_secs = 5
+# Batas waktu maksimum satu job (detik). 0 = tanpa batas.
+job_timeout_secs = 1800
 output_dir = "./output"
 # Default untuk job: "exit_code". Opsi "prompt_marker" hanya untuk sesi interaktif.
 completion_mode = "exit_code"
@@ -46,6 +52,8 @@ prompt_marker = ""
 [pty]
 initial_cols = 100
 initial_rows = 30
+# Batas maksimal sesi interaktif OPEN bersamaan (0 = tanpa batas)
+max_active_sessions = 5
 flush_interval_ms = 75
 flush_max_bytes = 32768
 broadcast_capacity = 256

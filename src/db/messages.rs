@@ -147,3 +147,39 @@ pub async fn prune_oldest_to_budget(
 
     Ok(res.rows_affected())
 }
+
+/// Menghapus pesan sesi lama secara bertahap hanya untuk sesi yang sudah `CLOSED`
+/// lebih lama dari `retention_days` dan tidak terkait dengan job aktif (`PENDING`/`PROCESSING`).
+pub async fn delete_expired_closed_messages(
+    pool: &MySqlPool,
+    retention_days: u32,
+    batch_limit: i64,
+) -> Result<u64, AppError> {
+    let days = retention_days.max(1) as i64;
+    let limit = batch_limit.clamp(100, 10_000);
+
+    let res = sqlx::query(
+        "DELETE sm FROM session_messages sm
+         INNER JOIN (
+             SELECT m.id
+             FROM session_messages m
+             INNER JOIN sessions s ON s.id = m.session_id
+             WHERE s.status = 'CLOSED'
+               AND s.closed_at IS NOT NULL
+               AND s.closed_at < DATE_SUB(UTC_TIMESTAMP(3), INTERVAL ? DAY)
+               AND NOT EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE j.session_id = s.id
+                     AND j.status IN ('PENDING', 'PROCESSING')
+               )
+             ORDER BY m.id ASC
+             LIMIT ?
+         ) expired ON expired.id = sm.id",
+    )
+    .bind(days)
+    .bind(limit)
+    .execute(pool)
+    .await?;
+
+    Ok(res.rows_affected())
+}

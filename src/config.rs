@@ -81,6 +81,11 @@ pub struct AgyConfig {
     pub job_args: Vec<String>,
     pub use_tmux: bool,
     pub close_timeout_secs: u64,
+    /// Lewati pengecekan login `agy` saat startup (berguna untuk dev/test dengan dummy binary).
+    pub skip_auth_check: bool,
+    /// Argumen perintah ringan non-interaktif untuk mengecek status login `agy`.
+    pub auth_check_args: Vec<String>,
+    pub auth_check_timeout_secs: u64,
 }
 
 impl Default for AgyConfig {
@@ -92,6 +97,9 @@ impl Default for AgyConfig {
             job_args: vec!["--output-format".to_string(), "stream-json".to_string()],
             use_tmux: true,
             close_timeout_secs: 5,
+            skip_auth_check: false,
+            auth_check_args: vec!["models".to_string()],
+            auth_check_timeout_secs: 10,
         }
     }
 }
@@ -103,6 +111,8 @@ pub struct WorkerConfig {
     pub poll_interval_ms: u64,
     pub default_max_attempts: u32,
     pub retry_backoff_secs: u64,
+    /// Batas waktu maksimum satu job berjalan (detik). 0 = tanpa batas.
+    pub job_timeout_secs: u64,
     pub output_dir: PathBuf,
     pub completion_mode: CompletionMode,
     pub verify_output_file: bool,
@@ -117,6 +127,7 @@ impl Default for WorkerConfig {
             poll_interval_ms: 1000,
             default_max_attempts: 3,
             retry_backoff_secs: 5,
+            job_timeout_secs: 1800,
             output_dir: PathBuf::from("./output"),
             completion_mode: CompletionMode::ExitCode,
             verify_output_file: false,
@@ -138,6 +149,8 @@ pub enum CompletionMode {
 pub struct PtyConfig {
     pub initial_cols: u16,
     pub initial_rows: u16,
+    /// Batas jumlah sesi interaktif OPEN bersamaan (0 = tanpa batas).
+    pub max_active_sessions: usize,
     pub flush_interval_ms: u64,
     pub flush_max_bytes: usize,
     pub broadcast_capacity: usize,
@@ -153,6 +166,7 @@ impl Default for PtyConfig {
         Self {
             initial_cols: 100,
             initial_rows: 30,
+            max_active_sessions: 5,
             flush_interval_ms: 75,
             flush_max_bytes: 32_768,
             broadcast_capacity: 256,
@@ -270,6 +284,9 @@ impl AppConfig {
             self.worker.concurrency = v.parse().map_err(|_| {
                 AppError::Config("RENDERRAIL_CONCURRENCY harus angka positif".into())
             })?;
+        }
+        if let Ok(v) = env::var("RENDERRAIL_SKIP_AUTH_CHECK") {
+            self.agy.skip_auth_check = parse_bool(&v, "RENDERRAIL_SKIP_AUTH_CHECK")?;
         }
 
         self.auth.password_hash = env::var("RENDERRAIL_PASSWORD_HASH").unwrap_or_default();

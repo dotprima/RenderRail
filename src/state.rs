@@ -4,7 +4,10 @@ use axum::extract::FromRef;
 use leptos::config::LeptosOptions;
 use sqlx::MySqlPool;
 
-use crate::{auth::AuthService, config::AppConfig, pty::SessionManager, worker::JobWorker};
+use crate::{
+    agy_check::AgyHealthMonitor, auth::AuthService, config::AppConfig, pty::SessionManager,
+    worker::JobWorker,
+};
 
 #[derive(Clone, FromRef)]
 pub struct AppState {
@@ -12,6 +15,7 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub db: MySqlPool,
     pub auth: Arc<AuthService>,
+    pub agy_health: Arc<AgyHealthMonitor>,
     pub sessions: Arc<SessionManager>,
     pub worker: Arc<JobWorker>,
 }

@@ -19,7 +19,10 @@ use crate::{
     db,
     error::AppError,
     protocol::SessionMessageDto,
-    pty::batcher::{spawn_batcher, BatchInput},
+    pty::{
+        batcher::{spawn_batcher, BatchInput},
+        tmux,
+    },
 };
 
 const DSR_QUERY: &[u8] = b"\x1b[6n";
@@ -33,10 +36,12 @@ pub enum SessionEvent {
 
 pub enum SessionCommand {
     Write(Vec<u8>),
-    /// Balasan kontrol terminal internal saat belum ada klien xterm terhubung.
+    /// Balasan kontrol terminal internal saat probe DSR awal atau belum ada klien xterm.
     WriteRaw(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     Close(oneshot::Sender<()>),
+    /// Melepas klien PTY tmux saat server restart tanpa mematikan sesi tmux di belakangnya.
+    Detach(oneshot::Sender<()>),
     ForceKill,
     NaturalExit,
 }
@@ -44,15 +49,42 @@ pub enum SessionCommand {
 pub struct LiveSession {
     pub id: String,
     pub kind: String,
+    pub tmux_name: Option<String>,
     cmd_tx: mpsc::Sender<SessionCommand>,
     batch_tx: mpsc::Sender<BatchInput>,
     events_tx: broadcast::Sender<SessionEvent>,
     closed: Arc<AtomicBool>,
+    detaching: Arc<AtomicBool>,
 }
 
 impl LiveSession {
     pub async fn spawn_interactive(
         session_id: String,
+        tmux_name: Option<String>,
+        db: MySqlPool,
+        config: Arc<AppConfig>,
+        on_closed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<Arc<Self>, AppError> {
+        let cmd = build_spawn_command(&config, tmux_name.as_deref());
+        Self::spawn_with_command(session_id, tmux_name, cmd, db, config, on_closed).await
+    }
+
+    #[cfg(all(unix, feature = "tmux"))]
+    pub async fn reattach_tmux(
+        session_id: String,
+        tmux_name: String,
+        db: MySqlPool,
+        config: Arc<AppConfig>,
+        on_closed: impl FnOnce(String) + Send + 'static,
+    ) -> Result<Arc<Self>, AppError> {
+        let cmd = tmux::build_attach_command(&tmux_name);
+        Self::spawn_with_command(session_id, Some(tmux_name), cmd, db, config, on_closed).await
+    }
+
+    async fn spawn_with_command(
+        session_id: String,
+        tmux_name: Option<String>,
+        cmd: CommandBuilder,
         db: MySqlPool,
         config: Arc<AppConfig>,
         on_closed: impl FnOnce(String) + Send + 'static,
@@ -70,15 +102,6 @@ impl LiveSession {
             })
             .map_err(|e| AppError::Internal(format!("Gagal membuka PTY: {e}")))?;
 
-        // Spawn langsung binary dari config tanpa shell.
-        let mut cmd = CommandBuilder::new(&config.agy.binary);
-        cmd.args(&config.agy.interactive_args);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        if Path::new(&config.agy.working_dir).exists() {
-            cmd.cwd(&config.agy.working_dir);
-        }
-
         let child = pair.slave.spawn_command(cmd).map_err(|e| {
             AppError::Internal(format!("Gagal menjalankan '{}': {e}", config.agy.binary))
         })?;
@@ -94,7 +117,6 @@ impl LiveSession {
             .map_err(|e| AppError::Internal(format!("Gagal membuka PTY writer: {e}")))?;
 
         let (events_tx, _) = broadcast::channel(config.pty.broadcast_capacity.max(32));
-        // Base64 menambah ~33% ukuran + envelope JSON -> batas chunk mentah <= 1/2 batas frame WS.
         let max_chunk_bytes = (config.server.max_ws_message_bytes / 2).max(1024);
 
         let batcher = spawn_batcher(
@@ -112,6 +134,7 @@ impl LiveSession {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(128);
         let (actor_done_tx, actor_done_rx) = oneshot::channel::<()>();
         let closed = Arc::new(AtomicBool::new(false));
+        let detaching = Arc::new(AtomicBool::new(false));
 
         spawn_pty_reader(
             session_id.clone(),
@@ -124,6 +147,7 @@ impl LiveSession {
 
         spawn_command_actor(
             session_id.clone(),
+            tmux_name.clone(),
             pair.master,
             writer,
             child,
@@ -134,30 +158,45 @@ impl LiveSession {
 
         let batch_tx_cleanup = batcher.tx.clone();
         let closed_cleanup = closed.clone();
+        let detaching_cleanup = detaching.clone();
         let sid_cleanup = session_id.clone();
 
         tokio::spawn(async move {
             let _ = actor_done_rx.await;
             closed_cleanup.store(true, Ordering::Release);
 
-            if let Err(err) = db::sessions::update_status(&db, &sid_cleanup, "CLOSED", true).await {
-                tracing::error!(
-                    session_id = %sid_cleanup,
-                    error = %err,
-                    "Gagal memperbarui status sesi menjadi CLOSED"
-                );
-            }
+            if detaching_cleanup.load(Ordering::Acquire) {
+                // Server restart dengan sesi tmux: flush batcher tanpa menandai sesi CLOSED di DB.
+                let (flush_done_tx, flush_done_rx) = oneshot::channel();
+                if batch_tx_cleanup
+                    .send(BatchInput::Flush(flush_done_tx))
+                    .await
+                    .is_ok()
+                {
+                    let _ = flush_done_rx.await;
+                }
+            } else {
+                if let Err(err) =
+                    db::sessions::update_status(&db, &sid_cleanup, "CLOSED", true).await
+                {
+                    tracing::error!(
+                        session_id = %sid_cleanup,
+                        error = %err,
+                        "Gagal memperbarui status sesi menjadi CLOSED"
+                    );
+                }
 
-            let (flush_done_tx, flush_done_rx) = oneshot::channel();
-            if batch_tx_cleanup
-                .send(BatchInput::CloseAndFlush {
-                    status: "CLOSED".to_string(),
-                    done: flush_done_tx,
-                })
-                .await
-                .is_ok()
-            {
-                let _ = flush_done_rx.await;
+                let (flush_done_tx, flush_done_rx) = oneshot::channel();
+                if batch_tx_cleanup
+                    .send(BatchInput::CloseAndFlush {
+                        status: "CLOSED".to_string(),
+                        done: flush_done_tx,
+                    })
+                    .await
+                    .is_ok()
+                {
+                    let _ = flush_done_rx.await;
+                }
             }
 
             on_closed(sid_cleanup);
@@ -166,10 +205,12 @@ impl LiveSession {
         Ok(Arc::new(Self {
             id: session_id,
             kind: "INTERACTIVE".to_string(),
+            tmux_name,
             cmd_tx,
             batch_tx: batcher.tx,
             events_tx,
             closed,
+            detaching,
         }))
     }
 
@@ -189,14 +230,11 @@ impl LiveSession {
             return Ok(());
         }
 
-        // Catat input user sebagai audit (`direction = "in"`); xterm hanya merender stream `out` dari PTY.
         let _ = self
             .batch_tx
             .send(BatchInput::Input(data.as_bytes().to_vec()))
             .await;
 
-        // Di Windows ConPTY, Enter pada PTY adalah '\r'; xterm sudah mengirim '\r',
-        // sedangkan input non-xterm (mis. test) yang mengirim '\n' tetap diterjemahkan aman.
         #[cfg(windows)]
         let wire_bytes = data.replace("\r\n", "\r").replace('\n', "\r").into_bytes();
         #[cfg(not(windows))]
@@ -223,6 +261,8 @@ impl LiveSession {
         }
     }
 
+    /// Penutupan eksplisit oleh user: menghentikan proses/sesi tmux, memperbarui DB ke CLOSED,
+    /// dan memastikan batcher menyelesaikan flush terakhir.
     pub async fn close(&self) {
         if self.is_closed() {
             return;
@@ -245,14 +285,69 @@ impl LiveSession {
             .await;
         }
     }
+
+    /// Graceful shutdown server: flush batcher terlebih dahulu, lalu lepas klien PTY.
+    /// Jika sesi memakai tmux, sesi tmux dibiarkan tetap hidup dan status DB tetap OPEN
+    /// agar bisa di-reattach saat server hidup kembali.
+    pub async fn detach_for_shutdown(&self) {
+        if self.is_closed() {
+            return;
+        }
+        self.flush().await;
+        if self.tmux_name.is_some() {
+            self.detaching.store(true, Ordering::Release);
+            let (done_tx, done_rx) = oneshot::channel();
+            if self
+                .cmd_tx
+                .send(SessionCommand::Detach(done_tx))
+                .await
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+            }
+        } else {
+            self.detaching.store(true, Ordering::Release);
+            let _ = self.cmd_tx.try_send(SessionCommand::ForceKill);
+        }
+    }
 }
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        if !self.is_closed() {
-            let _ = self.cmd_tx.try_send(SessionCommand::ForceKill);
+        if !self.is_closed() && !self.detaching.load(Ordering::Acquire) {
+            if self.tmux_name.is_some() {
+                self.detaching.store(true, Ordering::Release);
+                let (tx, _rx) = oneshot::channel();
+                let _ = self.cmd_tx.try_send(SessionCommand::Detach(tx));
+            } else {
+                let _ = self.cmd_tx.try_send(SessionCommand::ForceKill);
+            }
         }
     }
+}
+
+fn build_spawn_command(config: &AppConfig, tmux_name: Option<&str>) -> CommandBuilder {
+    #[cfg(all(unix, feature = "tmux"))]
+    if let Some(tname) = tmux_name {
+        return tmux::build_new_session_command(
+            tname,
+            &config.agy.binary,
+            &config.agy.interactive_args,
+            &config.agy.working_dir,
+        );
+    }
+
+    #[cfg(not(all(unix, feature = "tmux")))]
+    let _ = tmux_name;
+
+    let mut cmd = CommandBuilder::new(&config.agy.binary);
+    cmd.args(&config.agy.interactive_args);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    if Path::new(&config.agy.working_dir).exists() {
+        cmd.cwd(&config.agy.working_dir);
+    }
+    cmd
 }
 
 fn spawn_pty_reader(
@@ -272,8 +367,6 @@ fn spawn_pty_reader(
                 Ok(0) => break,
                 Ok(n) => {
                     let raw = buf[..n].to_vec();
-                    // Jawab probe DSR awal ConPTY (ESC[6n]) atau saat belum ada klien xterm
-                    // agar proses tidak macet menunggu respons terminal.
                     let dsr_hits = count_subslice(&raw, DSR_QUERY);
                     if dsr_hits > 0 && (events_tx.receiver_count() == 0 || !initial_dsr_handled) {
                         initial_dsr_handled = true;
@@ -302,8 +395,10 @@ fn spawn_pty_reader(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_command_actor(
     session_id: String,
+    tmux_name: Option<String>,
     master: Box<dyn MasterPty + Send>,
     mut writer: Box<dyn Write + Send>,
     mut child: Box<dyn Child + Send + Sync>,
@@ -313,7 +408,7 @@ fn spawn_command_actor(
 ) {
     tokio::task::spawn_blocking(move || {
         let child_pid = child.process_id();
-        let mut close_reply: Option<oneshot::Sender<()>> = None;
+        let mut reply_slot: Option<oneshot::Sender<()>> = None;
 
         while let Some(cmd) = cmd_rx.blocking_recv() {
             match cmd {
@@ -335,8 +430,18 @@ fn spawn_command_actor(
                     }
                 }
                 SessionCommand::Close(reply) => {
+                    if let Some(ref tname) = tmux_name {
+                        tmux::kill_session(tname);
+                    }
                     terminate_child(&mut child, child_pid, close_timeout);
-                    close_reply = Some(reply);
+                    reply_slot = Some(reply);
+                    break;
+                }
+                SessionCommand::Detach(reply) => {
+                    // Lepas klien tmux (SIGHUP/kill pada proses klien tmux) tanpa mematikan server sesi tmux.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    reply_slot = Some(reply);
                     break;
                 }
                 SessionCommand::ForceKill => {
@@ -353,7 +458,7 @@ fn spawn_command_actor(
         drop(writer);
         drop(master);
 
-        if let Some(reply) = close_reply {
+        if let Some(reply) = reply_slot {
             let _ = reply.send(());
         }
         let _ = actor_done_tx.send(());

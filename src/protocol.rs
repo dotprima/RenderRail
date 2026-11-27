@@ -1,6 +1,14 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemStatusDto {
+    pub agy_ready: bool,
+    pub agy_skipped: bool,
+    pub agy_message: Option<String>,
+    pub tmux_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDto {
     pub id: String,
     pub name: String,

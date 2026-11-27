@@ -4,6 +4,8 @@ pub mod protocol;
 pub mod server_fns;
 
 #[cfg(feature = "ssr")]
+pub mod agy_check;
+#[cfg(feature = "ssr")]
 pub mod auth;
 #[cfg(feature = "ssr")]
 pub mod config;

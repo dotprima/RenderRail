@@ -1,0 +1,156 @@
+use std::{
+    process::Stdio,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+use tokio::process::Command;
+
+use crate::{config::AppConfig, protocol::SystemStatusDto, pty::tmux};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyAuthStatus {
+    Ready,
+    Skipped,
+    NotAuthenticated(String),
+}
+
+/// Memeriksa ketersediaan dan status login `agy` secara non-interaktif dengan timeout.
+/// Jika gagal, server tetap berjalan tetapi `JobWorker` menahan eksekusi job dan UI
+/// menampilkan banner peringatan yang jelas.
+pub struct AgyHealthMonitor {
+    config: Arc<AppConfig>,
+    status: RwLock<AgyAuthStatus>,
+}
+
+impl AgyHealthMonitor {
+    pub fn new(config: Arc<AppConfig>) -> Self {
+        let initial = if config.agy.skip_auth_check {
+            AgyAuthStatus::Skipped
+        } else {
+            AgyAuthStatus::NotAuthenticated("Pemeriksaan login agy belum dijalankan".into())
+        };
+        Self {
+            config,
+            status: RwLock::new(initial),
+        }
+    }
+
+    pub fn current(&self) -> AgyAuthStatus {
+        self.status.read().expect("agy auth status lock poisoned").clone()
+    }
+
+    pub fn is_worker_allowed(&self) -> bool {
+        matches!(
+            self.current(),
+            AgyAuthStatus::Ready | AgyAuthStatus::Skipped
+        )
+    }
+
+    pub fn dto(&self) -> SystemStatusDto {
+        let tmux_available = self.config.agy.use_tmux && tmux::is_tmux_available();
+        match self.current() {
+            AgyAuthStatus::Ready => SystemStatusDto {
+                agy_ready: true,
+                agy_skipped: false,
+                agy_message: None,
+                tmux_available,
+            },
+            AgyAuthStatus::Skipped => SystemStatusDto {
+                agy_ready: true,
+                agy_skipped: true,
+                agy_message: None,
+                tmux_available,
+            },
+            AgyAuthStatus::NotAuthenticated(msg) => SystemStatusDto {
+                agy_ready: false,
+                agy_skipped: false,
+                agy_message: Some(msg),
+                tmux_available,
+            },
+        }
+    }
+
+    pub async fn check_now(&self) -> AgyAuthStatus {
+        if self.config.agy.skip_auth_check {
+            let st = AgyAuthStatus::Skipped;
+            *self.status.write().expect("agy auth status lock poisoned") = st.clone();
+            tracing::info!("Pengecekan login agy dilewati (agy.skip_auth_check = true)");
+            return st;
+        }
+
+        let binary = self.config.agy.binary.clone();
+        let args = self.config.agy.auth_check_args.clone();
+        let timeout_secs = self.config.agy.auth_check_timeout_secs.max(2);
+
+        let mut cmd = Command::new(&binary);
+        cmd.args(&args);
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+
+        let result = match cmd.spawn() {
+            Ok(child) => match tokio::time::timeout(
+                Duration::from_secs(timeout_secs),
+                child.wait_with_output(),
+            )
+            .await
+            {
+                Ok(Ok(output)) if output.status.success() => {
+                    tracing::info!(binary = %binary, "Pengecekan login agy berhasil");
+                    AgyAuthStatus::Ready
+                }
+                Ok(Ok(output)) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let detail = first_meaningful_line(&stderr)
+                        .or_else(|| first_meaningful_line(&stdout))
+                        .unwrap_or_else(|| format!("exit code {:?}", output.status.code()));
+                    let msg = format!(
+                        "agy belum login atau sesi autentikasi tidak valid ({detail}). Jalankan '{binary}' sekali secara manual di terminal server untuk login, lalu klik 'Cek Ulang'."
+                    );
+                    tracing::warn!(%msg, "Pengecekan login agy gagal — worker antrean ditahan");
+                    AgyAuthStatus::NotAuthenticated(msg)
+                }
+                Ok(Err(err)) => {
+                    let msg = format!(
+                        "Gagal membaca hasil pengecekan '{binary}': {err}. Pastikan agy terpasang dan sudah login."
+                    );
+                    tracing::warn!(%msg, "Pengecekan login agy gagal — worker antrean ditahan");
+                    AgyAuthStatus::NotAuthenticated(msg)
+                }
+                Err(_) => {
+                    let msg = format!(
+                        "Pengecekan login '{binary}' melebihi timeout ({timeout_secs}d). Jalankan '{binary}' secara manual di server untuk memastikan login aktif."
+                    );
+                    tracing::warn!(%msg, "Pengecekan login agy timeout — worker antrean ditahan");
+                    AgyAuthStatus::NotAuthenticated(msg)
+                }
+            },
+            Err(err) => {
+                let msg = format!(
+                    "Binary '{binary}' tidak ditemukan atau tidak dapat dijalankan: {err}. Periksa agy.binary di config.toml."
+                );
+                tracing::warn!(%msg, "Binary agy tidak dapat dijalankan — worker antrean ditahan");
+                AgyAuthStatus::NotAuthenticated(msg)
+            }
+        };
+
+        *self.status.write().expect("agy auth status lock poisoned") = result.clone();
+        result
+    }
+}
+
+fn first_meaningful_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            if line.len() > 200 {
+                format!("{}...", &line[..200])
+            } else {
+                line.to_string()
+            }
+        })
+}

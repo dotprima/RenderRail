@@ -81,6 +81,33 @@ pub async fn list(
     Ok(rows)
 }
 
+pub async fn list_open_by_kind(
+    pool: &MySqlPool,
+    kind: &str,
+) -> Result<Vec<SessionRecord>, AppError> {
+    let rows = sqlx::query_as::<_, SessionRecord>(
+        "SELECT id, name, kind, status, tmux_name, created_at, closed_at
+         FROM sessions
+         WHERE status = 'OPEN' AND kind = ?
+         ORDER BY created_at ASC",
+    )
+    .bind(kind)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn close_orphaned_job_sessions(pool: &MySqlPool) -> Result<u64, AppError> {
+    let res = sqlx::query(
+        "UPDATE sessions
+         SET status = 'CLOSED', closed_at = CURRENT_TIMESTAMP(3)
+         WHERE status = 'OPEN' AND kind = 'JOB'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 pub async fn update_status(
     pool: &MySqlPool,
     id: &str,

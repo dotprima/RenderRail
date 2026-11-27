@@ -1,3 +1,4 @@
+pub mod cleanup;
 pub mod detector;
 pub mod job_worker;
 

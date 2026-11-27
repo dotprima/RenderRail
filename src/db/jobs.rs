@@ -206,6 +206,47 @@ pub async fn mark_cancelled(pool: &MySqlPool, job_id: &str) -> Result<u64, AppEr
     Ok(res.rows_affected())
 }
 
+pub async fn clear_output_path(pool: &MySqlPool, job_id: &str) -> Result<(), AppError> {
+    sqlx::query("UPDATE jobs SET output_path = NULL WHERE id = ?")
+        .bind(job_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Memulihkan job `PROCESSING` yatim saat server restart dalam satu transaksi:
+/// - Jika `attempts < max_attempts`: kembalikan ke `PENDING` tanpa menambah `attempts`.
+/// - Jika `attempts >= max_attempts`: tandai `FAILED` agar `max_attempts` tetap dihormati.
+pub async fn recover_orphaned_processing(pool: &MySqlPool) -> Result<(u64, u64), AppError> {
+    let mut tx = pool.begin().await?;
+
+    let failed = sqlx::query(
+        "UPDATE jobs
+         SET status = 'FAILED',
+             finished_at = CURRENT_TIMESTAMP(3),
+             error = 'Job terhenti saat server restart dan mencapai batas max_attempts'
+         WHERE status = 'PROCESSING' AND attempts >= max_attempts",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let requeued = sqlx::query(
+        "UPDATE jobs
+         SET status = 'PENDING',
+             started_at = NULL,
+             finished_at = NULL,
+             error = 'Dipulihkan ke antrean setelah server restart'
+         WHERE status = 'PROCESSING' AND attempts < max_attempts",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok((requeued, failed))
+}
+
 pub async fn reset_for_manual_retry(pool: &MySqlPool, job_id: &str) -> Result<u64, AppError> {
     let res = sqlx::query(
         "UPDATE jobs

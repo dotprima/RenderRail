@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message as TungMsg};
 
 use renderrail::{
+    agy_check::AgyHealthMonitor,
     ansi::sanitize_ansi,
     auth::{password, AuthService},
     config::{
@@ -70,6 +71,9 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
             job_args: Vec::new(),
             use_tmux: false,
             close_timeout_secs: 2,
+            skip_auth_check: true,
+            auth_check_args: Vec::new(),
+            auth_check_timeout_secs: 5,
         },
         worker: WorkerConfig::default(),
         pty,
@@ -91,11 +95,13 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         .next()
         .unwrap()
         .to_string();
+    let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
     let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
     let worker = Arc::new(JobWorker::new(
         pool.clone(),
         config.clone(),
         sessions.clone(),
+        agy_health.clone(),
     ));
 
     let state = AppState {
@@ -103,6 +109,7 @@ async fn setup_test_state_with_pty(pty: PtyConfig) -> (AppState, String) {
         config,
         db: pool,
         auth,
+        agy_health,
         sessions,
         worker,
     };
@@ -114,6 +121,7 @@ async fn setup_test_state(broadcast_capacity: usize) -> (AppState, String) {
     setup_test_state_with_pty(PtyConfig {
         initial_cols: 100,
         initial_rows: 30,
+        max_active_sessions: 10,
         flush_interval_ms: 50,
         flush_max_bytes: 2048,
         broadcast_capacity,
@@ -253,6 +261,7 @@ async fn history_pruning_caps_stored_bytes_and_preserves_monotonic_seq() {
     let (state, _) = setup_test_state_with_pty(PtyConfig {
         initial_cols: 100,
         initial_rows: 30,
+        max_active_sessions: 10,
         flush_interval_ms: 40,
         flush_max_bytes: 1024,
         broadcast_capacity: 64,

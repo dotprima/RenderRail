@@ -1,9 +1,9 @@
 use std::{
     collections::HashMap,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -13,18 +13,20 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{broadcast, mpsc, oneshot, watch, Notify},
+    task::JoinHandle,
     time::{self, MissedTickBehavior},
 };
 
 use crate::{
+    agy_check::AgyHealthMonitor,
     config::AppConfig,
     db::{self, jobs::JobRecord, messages::NewSessionMessage},
     error::AppError,
     protocol::SessionMessageDto,
     pty::{SessionEvent, SessionManager},
     worker::detector::{
-        build_detector, parse_stream_json_line, snapshot_output_dir, CompletionDetector,
-        CompletionOutcome, DetectionContext,
+        build_detector, parse_stream_json_line, resolve_safe_output_path, snapshot_output_dir,
+        CompletionDetector, CompletionOutcome, DetectionContext, FileSnapshotEntry,
     },
 };
 
@@ -32,39 +34,72 @@ pub struct JobWorker {
     db: MySqlPool,
     config: Arc<AppConfig>,
     sessions: Arc<SessionManager>,
+    agy_health: Arc<AgyHealthMonitor>,
     detector: Arc<dyn CompletionDetector>,
     active_cancels: Arc<RwLock<HashMap<String, oneshot::Sender<()>>>>,
     wake_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl JobWorker {
-    pub fn new(db: MySqlPool, config: Arc<AppConfig>, sessions: Arc<SessionManager>) -> Self {
+    pub fn new(
+        db: MySqlPool,
+        config: Arc<AppConfig>,
+        sessions: Arc<SessionManager>,
+        agy_health: Arc<AgyHealthMonitor>,
+    ) -> Self {
         let detector = build_detector(&config.worker);
         let (shutdown_tx, _) = watch::channel(false);
         Self {
             db,
             config,
             sessions,
+            agy_health,
             detector,
             active_cancels: Arc::new(RwLock::new(HashMap::new())),
             wake_notify: Arc::new(Notify::new()),
             shutdown_tx,
+            handles: Mutex::new(Vec::new()),
         }
+    }
+
+    pub async fn recover_on_startup(&self) -> Result<(u64, u64), AppError> {
+        let (requeued, failed) = db::jobs::recover_orphaned_processing(&self.db).await?;
+        if requeued > 0 || failed > 0 {
+            tracing::info!(
+                requeued,
+                failed,
+                "Pemulihan job PROCESSING yatim saat startup selesai"
+            );
+        }
+        Ok((requeued, failed))
     }
 
     pub fn start(self: &Arc<Self>) {
         let concurrency = self.config.worker.concurrency.max(1);
+        let mut handles = self.handles.lock().expect("worker handles lock poisoned");
+
         for worker_idx in 0..concurrency {
             let this = self.clone();
             let mut shutdown_rx = self.shutdown_tx.subscribe();
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 tracing::info!(worker_idx, "JobWorker dimulai");
                 let poll = Duration::from_millis(this.config.worker.poll_interval_ms.max(100));
 
                 loop {
                     if *shutdown_rx.borrow() {
                         break;
+                    }
+
+                    // Tahan eksekusi antrean selama cek login agy gagal.
+                    if !this.agy_health.is_worker_allowed() {
+                        tokio::select! {
+                            _ = time::sleep(poll) => {}
+                            _ = this.wake_notify.notified() => {}
+                            _ = shutdown_rx.changed() => {}
+                        }
+                        continue;
                     }
 
                     match db::jobs::claim_next_pending(&this.db).await {
@@ -98,11 +133,12 @@ impl JobWorker {
 
                 tracing::info!(worker_idx, "JobWorker berhenti");
             });
+            handles.push(handle);
         }
     }
 
     pub fn notify_new_job(&self) {
-        self.wake_notify.notify_one();
+        self.wake_notify.notify_waiters();
     }
 
     pub async fn cancel_job(&self, job_id: &str) -> Result<(), AppError> {
@@ -132,7 +168,17 @@ impl JobWorker {
         self.wake_notify.notify_waiters();
     }
 
-    /// Mengembalikan `true` bila job di-requeue untuk retry sehingga worker perlu backoff.
+    pub async fn shutdown_and_wait(&self) {
+        self.shutdown();
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.handles.lock().expect("worker handles lock poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
     async fn execute_job(&self, job: JobRecord, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
         let job_id = job.id.clone();
         tracing::info!(
@@ -147,9 +193,15 @@ impl JobWorker {
             let msg = format!("Gagal menyiapkan direktori output: {err}");
             return self.handle_failure(&job, &msg).await;
         }
+
+        // Bersihkan file output sisa percobaan sebelumnya agar tidak dianggap hasil baru.
+        if let Some(ref stale) = job.output_path {
+            remove_safe_file(output_dir, Path::new(stale));
+            let _ = db::jobs::clear_output_path(&self.db, &job_id).await;
+        }
+
         let baseline_files = snapshot_output_dir(output_dir);
 
-        // Buat sesi read-only (kind = 'JOB') untuk menyimpan dan menyiarkan log/event stream-json.
         let short_id = &job_id[..job_id.len().min(8)];
         let session_name = format!("Job {short_id} (#{})", job.attempts);
         let session = match db::sessions::create(&self.db, &session_name, "JOB", None).await {
@@ -178,7 +230,6 @@ impl JobWorker {
             .expect("cancel map poisoned")
             .insert(job_id.clone(), cancel_tx);
 
-        // Spawn langsung binary `agy` tanpa shell; flag diambil dari config, prompt lewat arg `-p`.
         let mut cmd = Command::new(&self.config.agy.binary);
         cmd.args(&self.config.agy.job_args);
         cmd.arg("-p").arg(&job.prompt);
@@ -189,6 +240,9 @@ impl JobWorker {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
         cmd.kill_on_drop(true);
+        // Tempatkan proses job di process group tersendiri agar cancel/timeout memutus seluruh anak proses.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -241,20 +295,38 @@ impl JobWorker {
 
         drop(meta_tx);
 
+        let timeout_secs = self.config.worker.job_timeout_secs;
+        let timeout_fut = async move {
+            if timeout_secs > 0 {
+                time::sleep(Duration::from_secs(timeout_secs)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(timeout_fut);
+
+        let close_timeout = Duration::from_secs(self.config.agy.close_timeout_secs.max(1));
         let mut cancelled = false;
+        let mut timed_out = false;
         let mut shutting_down = false;
+
         let exit_code: Option<i32> = tokio::select! {
             status = child.wait() => {
                 status.ok().and_then(|s| s.code())
             }
             _ = &mut cancel_rx => {
                 cancelled = true;
-                terminate_tokio_child(&mut child, Duration::from_secs(self.config.agy.close_timeout_secs.max(1))).await;
+                terminate_process_tree(&mut child, close_timeout).await;
+                None
+            }
+            _ = &mut timeout_fut => {
+                timed_out = true;
+                terminate_process_tree(&mut child, close_timeout).await;
                 None
             }
             _ = shutdown_rx.changed() => {
                 shutting_down = true;
-                terminate_tokio_child(&mut child, Duration::from_secs(2)).await;
+                terminate_process_tree(&mut child, Duration::from_secs(2)).await;
                 None
             }
         };
@@ -279,28 +351,56 @@ impl JobWorker {
             }
         }
 
+        if timed_out {
+            let _ = log_tx
+                .send(format!("[timeout] Job dihentikan setelah {timeout_secs} detik"))
+                .await;
+        }
+
         drop(log_tx);
         let _ = log_handle.await;
         self.close_job_session(&session.id, &events_tx).await;
 
         if cancelled {
+            cleanup_partial_outputs(output_dir, &baseline_files, reported_output_path.as_deref());
             let _ = db::jobs::mark_cancelled(&self.db, &job_id).await;
             tracing::info!(job_id = %job_id, "Job dibatalkan");
             return false;
         }
 
         if shutting_down {
-            // Kembalikan ke PENDING saat server shutdown agar dipulihkan saat start ulang.
-            let _ = db::jobs::requeue_for_retry(&self.db, &job_id, "Server dihentikan saat job berjalan").await;
+            cleanup_partial_outputs(output_dir, &baseline_files, reported_output_path.as_deref());
+            // Hormati max_attempts: hanya requeue jika belum habis, tanpa mengubah attempts.
+            if job.attempts < job.max_attempts {
+                let _ = db::jobs::requeue_for_retry(
+                    &self.db,
+                    &job_id,
+                    "Server dihentikan saat job berjalan",
+                )
+                .await;
+            } else {
+                let _ = db::jobs::mark_failed(
+                    &self.db,
+                    &job_id,
+                    "Server dihentikan saat percobaan terakhir berjalan",
+                )
+                .await;
+            }
             return false;
+        }
+
+        if timed_out {
+            cleanup_partial_outputs(output_dir, &baseline_files, reported_output_path.as_deref());
+            let msg = format!("Job melebihi batas waktu maksimum ({timeout_secs} detik)");
+            return self.handle_failure(&job, &msg).await;
         }
 
         let ctx = DetectionContext {
             exit_code,
-            reported_output_path,
+            reported_output_path: reported_output_path.clone(),
             last_error,
             output_dir: output_dir.clone(),
-            baseline_files,
+            baseline_files: baseline_files.clone(),
             observed_text: None,
         };
 
@@ -315,7 +415,14 @@ impl JobWorker {
                 }
                 false
             }
-            CompletionOutcome::Failed { reason } => self.handle_failure(&job, &reason).await,
+            CompletionOutcome::Failed { reason } => {
+                cleanup_partial_outputs(
+                    output_dir,
+                    &baseline_files,
+                    reported_output_path.as_deref(),
+                );
+                self.handle_failure(&job, &reason).await
+            }
         }
     }
 
@@ -362,12 +469,35 @@ impl JobWorker {
     }
 }
 
+fn remove_safe_file(output_dir: &Path, candidate: &Path) {
+    if let Ok(safe) = resolve_safe_output_path(output_dir, candidate) {
+        let _ = fs::remove_file(safe);
+    }
+}
+
+/// Menghapus file setengah jadi yang dibuat oleh percobaan job yang gagal/dibatalkan/timeout.
+fn cleanup_partial_outputs(
+    output_dir: &Path,
+    baseline: &HashMap<PathBuf, FileSnapshotEntry>,
+    reported: Option<&str>,
+) {
+    if let Some(p) = reported {
+        remove_safe_file(output_dir, Path::new(p));
+    }
+    let current = snapshot_output_dir(output_dir);
+    for (path, _info) in current {
+        if !baseline.contains_key(&path) {
+            remove_safe_file(output_dir, &path);
+        }
+    }
+}
+
 fn spawn_text_batcher(
     session_id: String,
     db: MySqlPool,
     events_tx: broadcast::Sender<SessionEvent>,
     flush_interval_ms: u64,
-) -> (mpsc::Sender<String>, tokio::task::JoinHandle<()>) {
+) -> (mpsc::Sender<String>, JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<String>(512);
     let interval_ms = flush_interval_ms.clamp(25, 250);
 
@@ -452,24 +582,42 @@ async fn flush_text_batch(
     }
 }
 
-async fn terminate_tokio_child(child: &mut Child, timeout: Duration) {
+/// Memutus proses job beserta seluruh proses anaknya agar tidak ada proses `agy`/ffmpeg yatim.
+async fn terminate_process_tree(child: &mut Child, timeout: Duration) {
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {
+            let pgid = -(pid as i32);
             unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
+                libc::kill(pgid, libc::SIGTERM);
             }
             if time::timeout(timeout, child.wait()).await.is_ok() {
+                // Pastikan sisa anak di process group sudah berhenti.
+                unsafe {
+                    libc::kill(pgid, libc::SIGKILL);
+                }
                 return;
+            }
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
             }
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = timeout;
+        if let Some(pid) = child.id() {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         let _ = child.kill().await;
         let _ = child.wait().await;
     }

@@ -13,6 +13,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use renderrail::{
+    agy_check::AgyHealthMonitor,
     auth::{password, AuthService},
     config::{
         AgyConfig, AppConfig, AuthSecrets, CleanupConfig, CompletionMode, DatabaseConfig,
@@ -71,12 +72,16 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
             job_args: vec!["--output-format".into(), "stream-json".into()],
             use_tmux: false,
             close_timeout_secs: 2,
+            skip_auth_check: true,
+            auth_check_args: Vec::new(),
+            auth_check_timeout_secs: 5,
         },
         worker: WorkerConfig {
             concurrency: 1,
             poll_interval_ms: 100,
             default_max_attempts: 2,
             retry_backoff_secs: 0,
+            job_timeout_secs: 60,
             output_dir,
             completion_mode: CompletionMode::ExitCode,
             verify_output_file,
@@ -102,11 +107,13 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         .next()
         .unwrap()
         .to_string();
+    let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
     let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
     let worker = Arc::new(JobWorker::new(
         pool.clone(),
         config.clone(),
         sessions.clone(),
+        agy_health.clone(),
     ));
 
     let state = AppState {
@@ -114,6 +121,7 @@ async fn setup_m3_state(output_dir: PathBuf, verify_output_file: bool) -> (AppSt
         config,
         db: pool,
         auth,
+        agy_health,
         sessions,
         worker,
     };

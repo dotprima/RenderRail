@@ -20,6 +20,7 @@ mod server {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
     use renderrail::{
+        agy_check::AgyHealthMonitor,
         app::{shell, App},
         auth::{extract_client_ip, password, AuthService, ClientIp},
         config::AppConfig,
@@ -27,7 +28,7 @@ mod server {
         pty::SessionManager,
         routes,
         state::AppState,
-        worker::JobWorker,
+        worker::{cleanup, JobWorker},
     };
 
     pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -61,13 +62,23 @@ mod server {
 
         let pool = db::connect_and_migrate(&config.database).await?;
         let auth = Arc::new(AuthService::from_config(&config)?);
+        let agy_health = Arc::new(AgyHealthMonitor::new(config.clone()));
+        let _ = agy_health.check_now().await;
+
         let sessions = Arc::new(SessionManager::new(pool.clone(), config.clone()));
+        sessions.recover_on_startup().await?;
+
         let worker = Arc::new(JobWorker::new(
             pool.clone(),
             config.clone(),
             sessions.clone(),
+            agy_health.clone(),
         ));
+        worker.recover_on_startup().await?;
         worker.start();
+
+        let (cleanup_shutdown_tx, cleanup_shutdown_rx) = tokio::sync::watch::channel(false);
+        cleanup::spawn_cleanup_task(pool.clone(), config.cleanup.clone(), cleanup_shutdown_rx);
 
         let mut conf = get_configuration(None)?;
         conf.leptos_options.site_addr = addr;
@@ -78,6 +89,7 @@ mod server {
             config: config.clone(),
             db: pool,
             auth,
+            agy_health,
             sessions: sessions.clone(),
             worker: worker.clone(),
         };
@@ -111,7 +123,8 @@ mod server {
         .await?;
 
         tracing::info!("Shutdown diterima, menghentikan worker dan flush sesi aktif...");
-        worker.shutdown();
+        let _ = cleanup_shutdown_tx.send(true);
+        worker.shutdown_and_wait().await;
         sessions.shutdown_graceful().await;
         tracing::info!("RenderRail berhenti dengan bersih");
 
