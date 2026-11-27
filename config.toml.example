@@ -1,7 +1,10 @@
 [server]
 bind_addr = "127.0.0.1"
 port = 3000
-public_origin = "http://127.0.0.1:3000"
+# Daftar Origin yang diizinkan untuk WebSocket dan POST sensitif (eksplisit, tidak disimpulkan dari Host)
+allowed_origins = ["http://127.0.0.1:3000"]
+# Daftar IP reverse proxy tepercaya; X-Forwarded-For hanya dibaca jika peer termasuk daftar ini
+trusted_proxies = ["127.0.0.1"]
 # Set true di produksi di belakang HTTPS (Caddy/nginx)
 cookie_secure = false
 session_ttl_hours = 168

@@ -101,7 +101,11 @@ mod server {
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0);
-        let client_ip = ClientIp(extract_client_ip(request.headers(), peer));
+        let client_ip = ClientIp(extract_client_ip(
+            request.headers(),
+            peer,
+            state.auth.trusted_proxies(),
+        ));
         handle_server_fns_with_context(
             move || {
                 provide_context(state.clone());
@@ -120,7 +124,11 @@ mod server {
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0);
-        let client_ip = ClientIp(extract_client_ip(request.headers(), peer));
+        let client_ip = ClientIp(extract_client_ip(
+            request.headers(),
+            peer,
+            state.auth.trusted_proxies(),
+        ));
         let leptos_options = state.leptos_options.clone();
         let handler = leptos_axum::render_app_to_stream_with_context(
             move || {

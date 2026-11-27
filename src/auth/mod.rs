@@ -2,7 +2,7 @@ pub mod password;
 pub mod rate_limit;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::RwLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -33,28 +33,47 @@ pub struct AuthService {
     cookie_key: Key,
     cookie_secure: bool,
     session_ttl: Duration,
-    public_origin: String,
+    allowed_origins: HashSet<String>,
+    trusted_proxies: Vec<IpAddr>,
     rate_limiter: LoginRateLimiter,
     revoked: RwLock<HashMap<String, i64>>,
 }
 
 impl AuthService {
     pub fn from_config(cfg: &AppConfig) -> Result<Self, AppError> {
-        // Validasi format hash Argon2 saat startup agar error muncul lebih awal.
         let _ = argon2::PasswordHash::new(&cfg.auth.password_hash).map_err(|e| {
             AppError::Config(format!("Format RENDERRAIL_PASSWORD_HASH tidak valid: {e}"))
         })?;
 
+        let allowed_origins: HashSet<String> = cfg
+            .server
+            .allowed_origins
+            .iter()
+            .map(|o| normalize_origin(o))
+            .filter(|o| !o.is_empty())
+            .collect();
+        if allowed_origins.is_empty() {
+            return Err(AppError::Config(
+                "allowed_origins wajib berisi minimal satu origin".into(),
+            ));
+        }
+
+        let trusted_proxies = cfg.parsed_trusted_proxies()?;
         let cookie_key = Key::derive_from(cfg.auth.session_secret.as_bytes());
         Ok(Self {
             password_hash: cfg.auth.password_hash.clone(),
             cookie_key,
             cookie_secure: cfg.server.cookie_secure,
             session_ttl: Duration::from_secs(cfg.server.session_ttl_hours * 3600),
-            public_origin: normalize_origin(&cfg.server.public_origin),
+            allowed_origins,
+            trusted_proxies,
             rate_limiter: LoginRateLimiter::new(cfg.server.login_rate_limit_per_minute),
             revoked: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn trusted_proxies(&self) -> &[IpAddr] {
+        &self.trusted_proxies
     }
 
     pub async fn login(&self, ip: IpAddr, plain_password: String) -> Result<String, AppError> {
@@ -132,14 +151,29 @@ impl AuthService {
         cookie.encoded().to_string()
     }
 
+    /// Validasi header Origin hanya terhadap `allowed_origins` dari konfigurasi
+    /// (tidak pernah menyimpulkan origin dari header Host).
     pub fn validate_origin(&self, headers: &HeaderMap) -> bool {
-        let Some(origin) = headers
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-        else {
+        let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
             return false;
         };
-        normalize_origin(origin) == self.public_origin
+        self.allowed_origins.contains(&normalize_origin(origin))
+    }
+
+    pub fn require_origin(&self, headers: &HeaderMap) -> Result<(), AppError> {
+        if self.validate_origin(headers) {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden("Origin tidak diizinkan".into()))
+        }
+    }
+
+    pub fn require_authenticated(&self, headers: &HeaderMap) -> Result<(), AppError> {
+        if self.validate_headers(headers) {
+            Ok(())
+        } else {
+            Err(AppError::Unauthorized)
+        }
     }
 
     fn extract_session_payload(&self, headers: &HeaderMap) -> Option<SessionPayload> {
@@ -160,26 +194,35 @@ impl AuthService {
     }
 }
 
-pub fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> IpAddr {
+/// Mengambil IP klien dari `X-Forwarded-For` hanya jika peer termasuk `trusted_proxies`.
+/// Untuk multi-hop XFF, memilih IP paling kanan yang bukan trusted proxy agar tidak bisa di-spoof.
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted_proxies: &[IpAddr],
+) -> IpAddr {
     let peer_ip = peer
         .map(|addr| addr.ip())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    if peer_ip.is_loopback() {
-        if let Some(ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
+    if !trusted_proxies.contains(&peer_ip) {
+        return peer_ip;
+    }
+
+    if let Some(raw_xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+    {
+        let parsed: Vec<IpAddr> = raw_xff
+            .split(',')
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .collect();
+
+        if let Some(&client) = parsed.iter().rev().find(|ip| !trusted_proxies.contains(ip)) {
+            return client;
         }
-        if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next_back())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        {
-            return ip;
+        if let Some(&first) = parsed.first() {
+            return first;
         }
     }
 
@@ -209,7 +252,11 @@ mod tests {
         let hash = password::hash_password(plain_password).expect("hash ok");
         let cfg = AppConfig {
             server: ServerConfig {
-                public_origin: "https://render.example.com".into(),
+                allowed_origins: vec![
+                    "https://render.example.com".into(),
+                    "http://127.0.0.1:3000".into(),
+                ],
+                trusted_proxies: vec!["127.0.0.1".into()],
                 cookie_secure: true,
                 login_rate_limit_per_minute: 5,
                 ..ServerConfig::default()
@@ -249,14 +296,68 @@ mod tests {
     }
 
     #[test]
-    fn origin_validation() {
+    fn allowed_origins_validation_ignores_host() {
         let svc = test_service("my-pass");
-        let mut ok_headers = HeaderMap::new();
-        ok_headers.insert(header::ORIGIN, "https://render.example.com/".parse().unwrap());
-        assert!(svc.validate_origin(&ok_headers));
 
-        let mut bad_headers = HeaderMap::new();
-        bad_headers.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
-        assert!(!svc.validate_origin(&bad_headers));
+        let mut ok1 = HeaderMap::new();
+        ok1.insert(header::ORIGIN, "https://render.example.com/".parse().unwrap());
+        assert!(svc.validate_origin(&ok1));
+
+        let mut ok2 = HeaderMap::new();
+        ok2.insert(header::ORIGIN, "http://127.0.0.1:3000".parse().unwrap());
+        assert!(svc.validate_origin(&ok2));
+
+        let mut missing_origin_with_host = HeaderMap::new();
+        missing_origin_with_host.insert(header::HOST, "render.example.com".parse().unwrap());
+        assert!(!svc.validate_origin(&missing_origin_with_host));
+
+        let mut evil = HeaderMap::new();
+        evil.insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+        evil.insert(header::HOST, "render.example.com".parse().unwrap());
+        assert!(!svc.validate_origin(&evil));
+    }
+
+    #[test]
+    fn extract_client_ip_respects_trusted_proxies() {
+        let trusted = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+        // Peer bukan trusted proxy -> abaikan X-Forwarded-For
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("x-forwarded-for", "198.51.100.10".parse().unwrap());
+        let untrusted_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 54321);
+        assert_eq!(
+            extract_client_ip(&spoofed, Some(untrusted_peer), &trusted),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))
+        );
+
+        // Peer trusted proxy -> pakai X-Forwarded-For
+        let proxy_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 54321);
+        assert_eq!(
+            extract_client_ip(&spoofed, Some(proxy_peer), &trusted),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+        );
+
+        // Multi-hop XFF -> ambil IP paling kanan yang bukan trusted proxy
+        let trusted_chain = vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        ];
+        let mut chain = HeaderMap::new();
+        chain.insert(
+            "x-forwarded-for",
+            "1.2.3.4, 198.51.100.20, 10.0.0.1".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_client_ip(&chain, Some(proxy_peer), &trusted_chain),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))
+        );
+
+        // XFF tidak valid -> fallback ke peer IP
+        let mut invalid = HeaderMap::new();
+        invalid.insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+        assert_eq!(
+            extract_client_ip(&invalid, Some(proxy_peer), &trusted),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
     }
 }

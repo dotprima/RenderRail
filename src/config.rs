@@ -1,4 +1,8 @@
-use std::{env, fs, net::SocketAddr, path::PathBuf};
+use std::{
+    env, fs,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
 use serde::Deserialize;
 
@@ -27,7 +31,8 @@ pub struct AppConfig {
 pub struct ServerConfig {
     pub bind_addr: String,
     pub port: u16,
-    pub public_origin: String,
+    pub allowed_origins: Vec<String>,
+    pub trusted_proxies: Vec<String>,
     pub cookie_secure: bool,
     pub session_ttl_hours: u64,
     pub max_ws_message_bytes: usize,
@@ -40,7 +45,8 @@ impl Default for ServerConfig {
         Self {
             bind_addr: "127.0.0.1".to_string(),
             port: 3000,
-            public_origin: "http://127.0.0.1:3000".to_string(),
+            allowed_origins: vec!["http://127.0.0.1:3000".to_string()],
+            trusted_proxies: vec!["127.0.0.1".to_string()],
             cookie_secure: false,
             session_ttl_hours: 168,
             max_ws_message_bytes: 65_536,
@@ -212,10 +218,23 @@ impl AppConfig {
                 .parse()
                 .map_err(|_| AppError::Config("RENDERRAIL_PORT harus angka port valid".into()))?;
         }
-        if let Ok(v) = env::var("RENDERRAIL_PUBLIC_ORIGIN") {
-            if !v.trim().is_empty() {
-                self.server.public_origin = v;
+        if let Ok(v) = env::var("RENDERRAIL_ALLOWED_ORIGINS") {
+            let list: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                self.server.allowed_origins = list;
             }
+        }
+        if let Ok(v) = env::var("RENDERRAIL_TRUSTED_PROXIES") {
+            let list: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            self.server.trusted_proxies = list;
         }
         if let Ok(v) = env::var("RENDERRAIL_COOKIE_SECURE") {
             self.server.cookie_secure = parse_bool(&v, "RENDERRAIL_COOKIE_SECURE")?;
@@ -274,8 +293,28 @@ impl AppConfig {
                 "server.login_rate_limit_per_minute minimal 1".into(),
             ));
         }
+        if self.server.allowed_origins.is_empty() {
+            return Err(AppError::Config(
+                "server.allowed_origins wajib berisi minimal satu origin valid".into(),
+            ));
+        }
+        let _ = self.parsed_trusted_proxies()?;
         let _ = self.socket_addr()?;
         Ok(())
+    }
+
+    pub fn parsed_trusted_proxies(&self) -> Result<Vec<IpAddr>, AppError> {
+        self.server
+            .trusted_proxies
+            .iter()
+            .map(|raw| {
+                raw.trim().parse::<IpAddr>().map_err(|e| {
+                    AppError::Config(format!(
+                        "IP trusted_proxies tidak valid '{raw}': {e}"
+                    ))
+                })
+            })
+            .collect()
     }
 
     pub fn socket_addr(&self) -> Result<SocketAddr, AppError> {

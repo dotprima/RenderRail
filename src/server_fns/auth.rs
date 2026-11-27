@@ -13,14 +13,20 @@ pub async fn check_auth() -> Result<bool, ServerFnError> {
 
 #[server(Login, "/api")]
 pub async fn login(password: String) -> Result<(), ServerFnError> {
-    use axum::http::{header::SET_COOKIE, HeaderValue};
+    use axum::http::{header::SET_COOKIE, HeaderMap, HeaderValue};
     use leptos_axum::ResponseOptions;
 
     use crate::{auth::ClientIp, state::AppState};
 
     let state = expect_context::<AppState>();
     let client_ip = expect_context::<ClientIp>();
+    let headers = leptos_axum::extract::<HeaderMap>().await?;
     let response = expect_context::<ResponseOptions>();
+
+    state
+        .auth
+        .require_origin(&headers)
+        .map_err(|e| e.into_server_fn_error())?;
 
     let set_cookie = state
         .auth
@@ -43,6 +49,11 @@ pub async fn logout() -> Result<(), ServerFnError> {
     let state = expect_context::<AppState>();
     let headers = leptos_axum::extract::<HeaderMap>().await?;
     let response = expect_context::<ResponseOptions>();
+
+    state
+        .auth
+        .require_origin(&headers)
+        .map_err(|e| e.into_server_fn_error())?;
 
     let clear_cookie = state.auth.logout_cookie(&headers);
     let header_val = HeaderValue::from_str(&clear_cookie)

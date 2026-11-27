@@ -16,6 +16,9 @@ pub enum AppError {
     #[error("Tidak terautentikasi")]
     Unauthorized,
 
+    #[error("Akses ditolak: {0}")]
+    Forbidden(String),
+
     #[error("Terlalu banyak percobaan, coba lagi dalam {0} detik")]
     RateLimited(u64),
 
@@ -38,6 +41,7 @@ impl IntoResponse for AppError {
         let (status, message) = match &self {
             AppError::Config(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, self.to_string()),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
             AppError::RateLimited(_) => (StatusCode::TOO_MANY_REQUESTS, self.to_string()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
